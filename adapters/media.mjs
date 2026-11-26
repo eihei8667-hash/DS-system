@@ -67,6 +67,21 @@ function identifyImage(bytes) {
   throw adapterError('media.unsupported-image');
 }
 
+function identifyMedia(bytes, kind) {
+  if (kind === 'image') return identifyImage(bytes);
+  if (!bytes.length) throw adapterError('media.invalid-bytes');
+  if (kind === 'file') return bytes.subarray(0, 5).toString() === '%PDF-' ? 'application/pdf' : 'application/octet-stream';
+  if (kind !== 'voice') throw adapterError('media.invalid-kind');
+  const head = bytes.subarray(0, 16);
+  if (head.subarray(0, 4).toString() === 'OggS') return 'audio/ogg';
+  if (head.subarray(0, 4).toString() === 'RIFF' && head.subarray(8, 12).toString() === 'WAVE') return 'audio/wav';
+  if (head.subarray(0, 3).toString() === 'ID3' || (head[0] === 255 && (head[1] & 224) === 224)) return 'audio/mpeg';
+  if (head.includes(Buffer.from('#!SILK_V3'))) return 'audio/x-silk';
+  if (head.subarray(4, 8).toString() === 'ftyp') return 'audio/mp4';
+  if (head.subarray(0, 5).toString() === '#!AMR') return 'audio/amr';
+  throw adapterError('media.unsupported-audio');
+}
+
 function digest(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
@@ -133,19 +148,22 @@ export class MediaStore {
     }
   }
 
-  async put(input) {
+  async put(input, { kind = 'image' } = {}) {
     if (!(input instanceof Uint8Array)) throw adapterError('media.invalid-bytes');
     if (input.byteLength > this.maxBytes) throw adapterError('media.too-large');
     const bytes = Buffer.from(input);
-    const mime = identifyImage(bytes);
+    const mime = identifyMedia(bytes, kind);
     const id = digest(bytes);
     const prior = this.#writes.get(id);
-    if (prior) return prior.promise;
+    if (prior) {
+      await prior.promise;
+      return { id, mime, size: bytes.length };
+    }
     this.initialize();
     const activeBytes = [...this.#writes.values()].reduce((sum, item) => sum + item.size, 0);
     const known = this.retention?.canRead(id);
     this.retention?.admit(id, bytes.length, activeBytes, this.#protected());
-    const promise = this.#write(bytes, id, mime, known);
+    const promise = this.#write(bytes, id, mime, known, kind);
     this.#writes.set(id, { promise, size: known ? 0 : bytes.length });
     try {
       return await promise;
@@ -154,10 +172,10 @@ export class MediaStore {
     }
   }
 
-  async #write(bytes, id, mime, known) {
+  async #write(bytes, id, mime, known, kind) {
     if (known) {
       try {
-        await this.#read(id);
+        await this.#read(id, kind);
         return { id, mime, size: bytes.length };
       } catch (error) {
         if (error.code !== 'media.not-found') throw error;
@@ -172,7 +190,7 @@ export class MediaStore {
         await link(temp, output);
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        await this.#read(id);
+        await this.#read(id, kind);
       }
       this.retention?.addFile(id, bytes.length);
       return { id, mime, size: bytes.length };
@@ -184,13 +202,13 @@ export class MediaStore {
     }
   }
 
-  async read(id) {
+  async read(id, { kind = 'image' } = {}) {
     if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw adapterError('media.invalid-id');
     this.initialize();
     if (this.retention && !this.retention.canRead(id)) throw adapterError('media.not-found');
     this.#reads.set(id, (this.#reads.get(id) ?? 0) + 1);
     try {
-      return await this.#read(id);
+      return await this.#read(id, kind);
     } finally {
       const remaining = this.#reads.get(id) - 1;
       if (remaining) this.#reads.set(id, remaining);
@@ -198,7 +216,7 @@ export class MediaStore {
     }
   }
 
-  async #read(id) {
+  async #read(id, kind) {
     let handle;
     try {
       await this.ensureDirectory();
@@ -211,7 +229,7 @@ export class MediaStore {
       handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
       const bytes = await handle.readFile();
       if (bytes.length > this.maxBytes || digest(bytes) !== id) throw adapterError('media.corrupt-file');
-      return { bytes, mime: identifyImage(bytes), size: bytes.length };
+      return { bytes, mime: identifyMedia(bytes, kind), size: bytes.length };
     } catch (error) {
       if (error.delivery) throw error;
       throw adapterError(error.code === 'ENOENT' ? 'media.not-found' : 'media.read-failed');

@@ -1,12 +1,16 @@
 # 平台接入与上线验证
 
-适配器把入站内容转换为 `platform`、`id`、`conversationId`、`actorId`、`occurredAt`、`text` 和 `media`。引用或平台发送坐标可放在 `replyTo`、`target` 或 `segments`。媒体引用为 `{id, mime, size}`，`id` 是本地内容摘要。适配器根据已保存的入站事件决定回复对象，正文通过 `send(event, {text, media})` 发送。
+适配器将入站字段映射到 `platform`、`id`、`conversationId`、`actorId`、`occurredAt`、`text` 和 `media`。引用和发送坐标可放在 `replyTo`、`target` 或 `segments`。媒体引用为 `{id, mime, size}`，`id` 是本地内容摘要。核心依据获准的原事件确定回复目标，适配器复核平台坐标并通过 `send(event, {text, media})` 发送核心给出的正文。
 
 发送返回平台能提供的回执。明确拒绝的消息停止发送，可安全重试的错误按统一调度执行，可能已经送达的错误由管理员核对。出现后者时，先在真实会话中确认是否已经送达，再使用 `node --env-file-if-exists=.env tools/admin.mjs issues` 和 `resolve <numeric-episode-id> sent|retry|skip` 处置。
 
 ## QQ 与直连选择
 
 ### 首选个人 QQ 的 OneBot 路径
+
+当前默认以用户验证的 `@snowluma/runtime 2.4.1` 为准，镜像标签为 `snowluma-qq335:20261107`。HTTP 动作访问 `127.0.0.1:3000`，事件从 `127.0.0.1:3001` 的正向 WebSocket 接入。令牌分开配置，可按服务器实际设置选用 HTTP HMAC 上报。SnowLuma 容器内的运行时有独立 Node 版本要求。其版本从容器的 `/app/runtime/release.json` 查看，目前这套环境不提供 `get_version` 动作。
+
+样本确认段数组保留换行、缩进、空行和 Markdown 源文。图片 URL 只用于及时下载，默认只允许来自 `https://multimedia.nt.qq.com.cn`。落盘按内容摘要去重，`sub_type` 和申报大小保留为媒体元数据，平台 `summary` 和过期 URL 参数不会进入模型上下文。QQ 客户端可能按普通文字呈现 Markdown。此版本没有主动回放断线历史。
 
 个人 QQ 默认按 OneBot 11 配置。[`PersonalQQPlugin`](../adapters/qq-plugin.mjs) 由 DS-system 直接启动，连接本机协议端。登录和协议收发仍由协议端负责。每个私聊或群聊在大脑中只有一个活动窗口，封窗后在同一会话继续轮转。插件只负责 HTTP 或 WebSocket 接入、字段保真和投递。现有协议端可作为回滚入口，也可改用已通过样本验证的兼容实现。
 
@@ -37,12 +41,13 @@ B站路径基于附件的浏览器接口，使用 `DS_BILI_COOKIE`，只读取�
 
 - 设置本地 `bili.ownerId` 可收取管理员会话最新的文字私信。发送前需开启 `allowWrites`，检验原作者、会话、收件人及双方互关。私信通道支持文字，受平台会话可见性约束。轮询间隔中若连续到达多条，列表接口可能只提供最后一条。避免把它当作完整的私信历史同步。
 - 设置 `bili.enableComments` 可读取回复通知。每次检查通知首页的最多八条候选，同一条通知最多回读两页楼层。只有找出匹配回复 ID 和作者的原文才会入库。生成的 B 站公开评论默认进入待审核，管理员通过本机命令查看对应草稿后批准。账号冻结、接口变更、繁忙账号以及长时间离线会影响覆盖范围。
+- 可读分 P 弹幕和直播间最近弹幕，也可针对动态、视频时间点或直播间生成公开草稿。每条草稿须经管理员审核，发送时再次复核目标。 `bili.share-delivery` 另按核心排程向明确授权的 OneBot QQ 群发送清单中一条视频的标题和链接。 [B 站命令、权限与群分享](bili-automation.md)
 - 文本动态由运营者提供本地 UTF-8 文件，设置 `allowWrites` 和 `allowDynamicPublish`，停服务后运行 `node --env-file-if-exists=.env tools/admin.mjs bili-publish <private-utf8-file>`，再启动服务。管理员应先核对公开内容。此命令使用同一额度，发送可能已经生效时须在动态页核对。动态发布支持纯文本，私信和评论适配的自动发送也限纯文本。
 - 先以只读模式验证自己的账号及目标会话。在测试会话确认文本原样和发送回执，再开启写入。遇到过期、风控、限流或异常响应，检查授权与站点状态。平台接口的普通错误码、网络超时、回执缺少 ID 等可能体现不同发送状态，依据 `issues` 和平台实况处置。
 
 ## 微信公众号
 
-公众号通道通过安全模式接收获准 OpenID 的文本与图片，发送客服消息受账号权限和交互窗口约束。后续补充的桌面桥接源码提供了 AT-SPI 参考，个人微信路径独立部署，覆盖获准桌面私聊、群聊与受控文字回复。 [个人微信部署](wechat-personal.md) · [微信公众号接入](https://developers.weixin.qq.com/doc/offiaccount/Basic_Information/Access_Overview.html) · [微信公众号客服消息](https://developers.weixin.qq.com/doc/offiaccount/Message_Management/Service_Center_messages.html)
+公众号通道通过安全模式接收获准 OpenID 的文本与图片，发送客服消息受账号权限和交互窗口约束。个人微信路径独立部署到 Linux 图形会话，覆盖获准的桌面私聊、群聊、可核对的附件与受控文字回复。 [个人微信部署](wechat-personal.md) · [微信公众号接入](https://developers.weixin.qq.com/doc/offiaccount/Basic_Information/Access_Overview.html) · [微信公众号客服消息](https://developers.weixin.qq.com/doc/offiaccount/Message_Management/Service_Center_messages.html)
 
 1. 将公网 HTTPS 反代只用于微信 `/events/wechat` 回调，服务与管控路径保持回环访问。公众号后台选择安全模式，配置 AppID、Token、EncodingAESKey。令牌和加密密钥用 `DS_WECHAT_TOKEN`、`DS_WECHAT_ENCODING_AES_KEY` 私下设置。
 2. 把获准测试的 OpenID 写入本地 `wechat.conversations`。先验证 GET 挑战回显、有效签名的加密 POST 和错误签名拒绝，再发送测试文字。时钟同步须正常，签名时间窗口为五分钟。
@@ -50,7 +55,7 @@ B站路径基于附件的浏览器接口，使用 `DS_BILI_COOKIE`，只读取�
 
 ## 测试边界
 
-仓库回归测试使用构造的 OneBot、B站和微信公众号请求与响应。真实平台上线前验证当时的账号权限、连接方式、媒体接收、重连和对端显示。切换后仅在你控制的少量测试会话开启发送，保留切换前的私有备份，使用 `/healthz` 和管理员状态检查服务。发现错误收件人、未知回执或重复发送，应暂停受影响平台并在真实客户端核对。
+仓库回归测试使用构造的 OneBot、B 站、公众号和个人微信请求、响应及桌面控件。真实平台上线前验证当时的账号权限、连接方式、媒体接收、重连和对端显示。切换后仅在你控制的少量测试会话开启发送，保留切换前的私有备份，使用 `/healthz` 和管理员状态检查服务。发现错误收件人、未知回执或重复发送，应暂停受影响平台并在真实客户端核对。
 
 ## 图片送入模型
 

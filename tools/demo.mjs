@@ -13,6 +13,7 @@ const directory = mkdtempSync(join(tmpdir(), 'ds-offline-demo-'));
 const now = Date.now();
 const prompts = [];
 const sent = [];
+const answer = '  **收到了。**\n\n这里保留换行。  ';
 const adapter = {
   async send(event, reply) {
     sent.push({ platform: event.platform, text: reply.text });
@@ -42,7 +43,7 @@ try {
       async generate(messages, { beforeRequest }) {
         await beforeRequest();
         prompts.push(messages);
-        return { text: '收到了。\n这里保留换行。', media: [] };
+        return { text: answer, media: [] };
       }
     },
     adapters: { qq: adapter, bili: adapter, wechat: adapter },
@@ -52,14 +53,18 @@ try {
   const first = example('qq', 'demo-one', '今天把桂花乌龙留到晚上。');
   assert.equal(brain.ingest(first).accepted, true);
   assert.equal(brain.ingest(first).accepted, false);
-  brain.ingest(example('bili', 'demo-one', '收到一条演示评论。'));
+  const { episodeId } = brain.ingest(example('bili', 'demo-one', '收到一条演示评论。'));
   brain.ingest(example('wechat', 'demo-one', '收到一条演示公众号消息。'));
   brain.ingest(example('qq', 'demo-two', '还记得我们留的茶吗？'));
-  for (let step = 0; step < 8; step += 1) assert.equal(await brain.step(), true);
+  for (let step = 0; step < 3; step += 1) assert.equal(await brain.step(), true);
+  assert.deepEqual(sent.map(entry => entry.platform), ['qq']);
+  assert.deepEqual(store.pendingReviews().map(row => ({ ...row })), [{ episodeId, platform: 'bili' }]);
+  assert.equal(store.reviewReply(episodeId, true), true);
+  for (let step = 0; step < 5; step += 1) assert.equal(await brain.step(), true);
   assert.equal(await brain.step(), false);
 
   assert.deepEqual(sent.map(entry => entry.platform), ['qq', 'bili', 'wechat', 'qq']);
-  assert.ok(sent.every(entry => entry.text.includes('\n')));
+  assert.ok(sent.every(entry => entry.text === answer));
   assert.ok(prompts.every(messages => messages[0].content === persona));
   assert.doesNotMatch(JSON.stringify(prompts[1]), /桂花乌龙/u);
   assert.doesNotMatch(JSON.stringify(prompts[2]), /桂花乌龙/u);

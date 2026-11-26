@@ -169,7 +169,6 @@ export class TaskScheduler {
   }
 
   #enqueue(spec, now, hour) {
-    if (spec.localHour !== null && spec.localHour !== hour) return;
     const slot = spec.localHour === null
       ? now - now % spec.intervalMs
       : this.#localHourSlot(now, hour, spec.intervalMs);
@@ -255,10 +254,11 @@ export class TaskScheduler {
 
   async #run({ paused, quiet, signal }) {
     if ((typeof quiet === 'function' ? quiet() : quiet) || signal?.aborted) return false;
-    const specs = [...this.#specs.values()].filter(spec => spec.enabled && !paused(spec.type));
     const now = this.now();
     const day = this.dayFormat.format(now);
     const hour = Number(this.hourFormat.format(now));
+    const specs = [...this.#specs.values()].filter(spec => spec.enabled && !paused(spec.type) &&
+      (spec.localHour === null || spec.localHour === hour));
     this.#cleanup(now, day);
     for (const spec of specs) this.#enqueue(spec, now, hour);
     const claim = this.#claim(specs, now, day);

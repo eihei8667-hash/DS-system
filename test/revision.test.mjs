@@ -9,12 +9,14 @@ import { QQOfficialAdapter } from '../adapters/qq-official.mjs';
 import { startOneBotEvents } from '../adapters/onebot-events.mjs';
 import { WeChatPersonalAdapter } from '../adapters/wechat-personal.mjs';
 import { loadConfig } from '../core/config.mjs';
+import { operationError } from '../core/errors.mjs';
 import { deliver, PlatformSocket, splitText } from '../core/socket.mjs';
 import { Store } from '../core/store.mjs';
+import { TaskScheduler } from '../core/tasks.mjs';
 import { startPanel } from '../panel/server.mjs';
 import { migrate } from '../tools/migrate.mjs';
 import { migrateBili } from '../tools/migrate-bili.mjs';
-import { BiliDiscovery } from '../adapters/bili-discovery.mjs';
+import { BiliDiscovery } from '../core/bili-tasks.mjs';
 
 test('official QQ verifies raw webhook bytes and sends exact text directly to the official sandbox', async () => {
   const calls = [];
@@ -92,12 +94,14 @@ test('memory closes atomically, scopes derived data, and excludes forgotten evid
   try {
     const event = { platform: 'qq', conversationId: 'private:1111', actorId: '1111', id: '1',
       occurredAt: new Date().toISOString(), text: '还需要写测试', media: [] };
-    const { episodeId } = store.ingest(event);
+    const { episodeId } = store.ingest(event, { observe: true });
     const first = store.openSession(event, null);
     const entry = { kind: 'pending', title: '补测试', value: '加一条回归测试', state: 'open' };
-    assert.throws(() => store.openSession(event, first, [{ ...entry, sources: [9999] }]));
+    const idle = store.idleWindow(0, ['qq']);
+    assert.throws(() => store.finishIdle(idle, [{ ...entry, sources: [9999] }], 0.82));
     assert.equal(store.activeSession(event), first);
-    const second = store.openSession(event, first, [{ ...entry, sources: [episodeId] }]);
+    assert.equal(store.finishIdle(idle, [{ ...entry, sources: [episodeId] }], 0.82), true);
+    const second = store.openSession(event, null);
     assert.notEqual(first, second);
     assert.equal(store.derivedFor(event).pending[0].value, entry.value);
     assert.deepEqual(store.derivedFor({ ...event, conversationId: 'private:2222' }).pending, []);
@@ -167,13 +171,26 @@ test('panel requires authentication and CSRF, then applies a persisted pause', a
   try {
     const config = loadConfig({ env: { DS_PANEL_TOKEN: 'fixture-panel-local-password-value' } });
     config.runtimeDirectory = directory;
+    const scheduler = new TaskScheduler(join(directory, 'tasks.sqlite'));
+    try {
+      scheduler.register('bili.share-delivery', { write: true, run() {
+        throw operationError('BILI_SHARE_DELIVERY_FAILED', 'ambiguous');
+      } }).define({ id: 'example-share', type: 'bili.share-delivery', intervalMs: 60_000, dailyLimit: 1,
+        payload: { group: 'group:123456' } });
+      await scheduler.tick();
+    } finally { scheduler.close(); }
     panel = await startPanel(config, { port: 0 });
     const origin = 'http://127.0.0.1:' + panel.server.address().port;
     const auth = 'Basic ' + Buffer.from('operator:' + config.secrets.panelToken).toString('base64');
     assert.equal((await fetch(origin + '/api/status')).status, 401);
     const first = await fetch(origin + '/api/status', { headers: { authorization: auth } });
     assert.equal(first.status, 200);
-    const { csrf } = await first.json();
+    const { csrf, tasks } = await first.json();
+    assert.deepEqual(tasks.issues, [{ runId: 1, type: 'bili.share-delivery', stage: 'ambiguous',
+      attempts: 1, code: 'BILI_SHARE_DELIVERY_FAILED' }]);
+    assert.doesNotMatch(JSON.stringify(tasks), /group:123456/);
+    const page = await fetch(origin + '/', { headers: { authorization: auth } });
+    assert.match(await page.text(), /id="task-issues"/);
     const send = originHeader => fetch(origin + '/api/control', { method: 'POST', headers: {
       authorization: auth, origin: originHeader, 'X-DS-CSRF': csrf, 'Content-Type': 'application/json'
     }, body: JSON.stringify({ kind: 'pause', platform: 'qq-official', paused: true }) });

@@ -81,6 +81,8 @@ function render(data) {
   byId('issues').replaceChildren(...data.issues.map(item => element('li', '#' + item.episodeId + ' · ' + item.stage)));
   byId('reviews').replaceChildren(...data.reviews.map(item => element('li', '#' + item.episodeId + ' · 待审核 · ' + item.platform)));
   pairs('tasks', Object.entries(data.tasks.counts ?? {}));
+  byId('task-issues').replaceChildren(...data.tasks.issues.map(item =>
+    element('li', '任务 #' + item.runId + ' · ' + item.type + ' · ' + item.stage)));
   pairs('media', Object.entries(data.media ?? {}).filter(([, value]) => typeof value === 'number'));
 }
 

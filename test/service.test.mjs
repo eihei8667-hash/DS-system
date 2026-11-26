@@ -23,7 +23,8 @@ test('HTTP gateway verifies OneBot raw body and replies once from a persisted jo
     config.secrets.qqWebhook = fixtureSecret;
     config.secrets.qqAccess = 'fixture-onebot-access';
     config.secrets.model = 'fixture-model-key';
-    Object.assign(config.qq, { enabled: true, selfId: '123456789', conversations: ['private:987654321', 'group:333333'] });
+    Object.assign(config.qq, { enabled: true, selfId: '123456789', eventWebSocket: '',
+      conversations: ['private:987654321', 'group:333333'] });
     const requests = [];
     const logs = [];
     application = await start(config, {

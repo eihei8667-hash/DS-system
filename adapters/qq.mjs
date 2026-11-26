@@ -25,6 +25,16 @@ function imageSource(data) {
   return null;
 }
 
+function imageMetadata(data) {
+  const subtype = typeof data.sub_type === 'number' || /^\d{1,3}$/.test(data.sub_type ?? '') ? Number(data.sub_type) : -1;
+  const declaredBytes = typeof data.file_size === 'number' || /^\d{1,12}$/.test(data.file_size ?? '')
+    ? Number(data.file_size) : -1;
+  return {
+    ...(Number.isInteger(subtype) && subtype >= 0 && subtype <= 255 ? { subType: subtype } : {}),
+    ...(Number.isSafeInteger(declaredBytes) && declaredBytes >= 0 ? { declaredBytes } : {})
+  };
+}
+
 export class QQAdapter {
   constructor({ endpoint, accessToken, selfId, mediaStore, mediaOrigins = [], fetchImpl = fetch, timeoutMs = 7000,
     quoteReplies = false, mentionSender = false, allowRecall = false }) {
@@ -98,7 +108,7 @@ export class QQAdapter {
         }
         case 'image': {
           const index = segments.length;
-          segments.push({ type: 'image', unavailable: 'MEDIA_URL_MISSING' });
+          segments.push({ type: 'image', unavailable: 'MEDIA_URL_MISSING', ...imageMetadata(data) });
           imageSources.push({ index, url: imageSource(data) });
           break;
         }
@@ -136,14 +146,22 @@ export class QQAdapter {
       actorId, occurredAt, text: textParts.join(''), media: [], mentioned, segments,
       ...(replyTo === undefined ? {} : { replyTo }),
     };
+    const sequence = numericId(payload.message_seq);
+    const realId = numericId(payload.real_id, true);
+    if (sequence !== null) event.messageSequence = sequence;
+    if (realId !== null) event.protocolMessageId = realId;
     if (authorize && !(await authorize(event))) return null;
     if (!includeMedia) return event;
+    const downloaded = new Map();
     for (const { index, url } of imageSources.slice(0, MAX_IMAGES)) {
       if (!url || !this.mediaStore) continue;
       try {
-        const ref = await this.mediaStore.download(url, { origins: this.mediaOrigins, fetchImpl: this.fetch });
-        event.media.push(ref);
-        segments[index] = { type: 'image', id: ref.id };
+        const ref = downloaded.get(url) ??
+          await this.mediaStore.download(url, { origins: this.mediaOrigins, fetchImpl: this.fetch });
+        downloaded.set(url, ref);
+        if (!event.media.some(media => media.id === ref.id)) event.media.push(ref);
+        delete segments[index].unavailable;
+        segments[index].id = ref.id;
       } catch (error) {
         segments[index].unavailable = error.code === 'media.origin-denied' ? 'ORIGIN_DENIED' : 'DOWNLOAD_UNAVAILABLE';
       }
@@ -170,8 +188,8 @@ export class QQAdapter {
       throw adapterError('qq.invalid-reply');
     }
 
-    const replyTo = reply?.replyTo ?? (this.quoteReplies ? event.id : null);
-    const mention = group && this.mentionSender ? numericId(event.actorId) : null;
+    const replyTo = reply?.replyTo ?? (this.quoteReplies && !event.proactive ? event.id : null);
+    const mention = group && this.mentionSender && !event.proactive ? numericId(event.actorId) : null;
     const parts = reply?.segments ?? [
       ...(replyTo == null ? [] : [{ type: 'reply', id: replyTo }]),
       ...(mention ? [{ type: 'at', target: mention }] : []),

@@ -23,5 +23,6 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: node tools/check.mjs
       - run: python3 -m py_compile deploy/wechat-personal.py
+      - run: python3 -m unittest discover -s test -p test_wechat_personal.py -v
       - run: node --test
       - run: node tools/demo.mjs

@@ -9,7 +9,9 @@ const digestId = /^[a-f0-9]{64}$/;
 const tailLimit = 80;
 const bodyLimit = 128 * 1024;
 const preAction = new Set(['BUSY', 'CHAT_UNAVAILABLE', 'PANE_STALE', 'DESKTOP_UNAVAILABLE', 'COMPOSER_NOT_READY']);
+const mediaRowUnverified = 'MEDIA_ROW_UNVERIFIED';
 const attachmentMarkers = new Set(['image', 'sticker', 'voice', 'video', 'file', 'link', 'forward', 'other']);
+const retrievable = new Set(['image', 'sticker', 'voice', 'file']);
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -37,18 +39,6 @@ function endpointFor(value) {
   } catch {
     throw operationError('WECHAT_PERSONAL_ENDPOINT_INVALID');
   }
-}
-
-function groupWake(text, words) {
-  const normalized = text.normalize('NFKC').trimStart();
-  return words.some(word => {
-    const wake = word.normalize('NFKC');
-    return [wake, '@' + wake].some(prefix => {
-      if (!normalized.startsWith(prefix)) return false;
-      const next = normalized.slice(prefix.length, prefix.length + 1);
-      return !next || /[\s,，.!！？?。:：、]/u.test(next);
-    });
-  });
 }
 
 function parseRows(payload) {
@@ -87,13 +77,17 @@ function fixtureCursors() {
 }
 
 export class WeChatPersonalAdapter {
-  constructor({ endpoint, token, chats, allowWrites = false, cursorStore, fetchImpl = fetch, clock = Date.now }) {
+  constructor({ endpoint, token, chats, allowWrites = false, captureMedia = false, mediaStore,
+    mediaTextScopes = [], cursorStore, fetchImpl = fetch, clock = Date.now }) {
     this.endpoint = endpointFor(endpoint);
     if (!safeToken.test(token ?? '')) throw operationError('WECHAT_PERSONAL_TOKEN_INVALID');
     this.token = token;
     this.chats = new Map(validatePersonalChats(chats).map(chat => [chat.id, chat]));
     if (!this.chats.size) throw operationError('WECHAT_PERSONAL_CHATS_INVALID');
     this.allowWrites = allowWrites;
+    this.captureMedia = captureMedia;
+    this.mediaTextScopes = new Set(mediaTextScopes);
+    this.mediaStore = mediaStore;
     this.cursorStore = cursorStore ?? fixtureCursors();
     this.fetchImpl = fetchImpl;
     this.clock = clock;
@@ -101,7 +95,7 @@ export class WeChatPersonalAdapter {
   }
 
   async request(action, body, { signal, sending = false } = {}) {
-    const timeout = AbortSignal.timeout(sending ? 20_000 : 12_000);
+    const timeout = AbortSignal.timeout(sending || action === 'media' ? 20_000 : 12_000);
     let response;
     let payload;
     try {
@@ -110,7 +104,8 @@ export class WeChatPersonalAdapter {
         headers: { 'x-wechat-token': this.token, 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       });
-      payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await readBounded(response, bodyLimit)));
+      payload = JSON.parse(new TextDecoder('utf-8', { fatal: true })
+        .decode(await readBounded(response, action === 'media' ? 6 * 1024 * 1024 : bodyLimit)));
     } catch (error) {
       const beforeConnect = ['ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'].includes(error.cause?.code);
       throw operationError('WECHAT_PERSONAL_TRANSPORT', !sending || beforeConnect ? 'retryable' : 'ambiguous');
@@ -119,7 +114,8 @@ export class WeChatPersonalAdapter {
       throw operationError('WECHAT_PERSONAL_UNATTESTED_TARGET', sending ? 'ambiguous' : 'rejected');
     }
     if (!response.ok || payload.ok !== true) {
-      if (preAction.has(payload.code) && payload.postAction === false) {
+      if ((preAction.has(payload.code) || (action === 'media' && payload.code === mediaRowUnverified)) &&
+          payload.postAction === false) {
         throw operationError('WECHAT_PERSONAL_' + payload.code, 'retryable');
       }
       if (payload.postAction === false) throw operationError('WECHAT_PERSONAL_REQUEST_REJECTED');
@@ -127,6 +123,31 @@ export class WeChatPersonalAdapter {
     }
     if (payload.verified !== true) throw operationError('WECHAT_PERSONAL_UNATTESTED_TARGET', sending ? 'ambiguous' : 'rejected');
     return payload;
+  }
+
+  async attachment(chat, row, signal) {
+    const segment = { type: row.kind };
+    if (!this.captureMedia || !this.mediaStore || !retrievable.has(row.kind)) {
+      return { segment: { ...segment, unavailable: 'MEDIA_NOT_CAPTURED' } };
+    }
+    const includeText = this.mediaTextScopes.has(chat.id) && ['voice', 'file'].includes(row.kind);
+    const result = await this.request('media', {
+      chat: chat.id, fingerprint: row.fingerprint, ...(includeText ? { includeText } : {})
+    }, { signal });
+    const asset = result.asset;
+    if (asset?.kind !== row.kind) throw operationError('WECHAT_MEDIA_UNATTESTED');
+    if (asset.unavailable === 'ORIGINAL_NOT_EXPOSED') return { segment: { ...segment, unavailable: asset.unavailable } };
+    if (!['original', 'screen-crop'].includes(asset.source) ||
+        (asset.source === 'screen-crop' && !['image', 'sticker'].includes(row.kind)) ||
+        typeof asset.data !== 'string' || asset.data.length > 5_592_408 || !/^[A-Za-z0-9+/=]+$/.test(asset.data)) {
+      throw operationError('WECHAT_MEDIA_UNATTESTED');
+    }
+    const media = await this.mediaStore.put(Buffer.from(asset.data, 'base64'), {
+      kind: row.kind === 'sticker' ? 'image' : row.kind
+    });
+    const note = includeText && typeof asset.note === 'string' && asset.note.trim() && [...asset.note].length <= 1200
+      ? { kind: row.kind, text: asset.note } : undefined;
+    return { media, note, segment: { type: row.kind, id: media.id, source: asset.source } };
   }
 
   async poll({ signal, onError = () => {} } = {}) {
@@ -147,17 +168,29 @@ export class WeChatPersonalAdapter {
         const newRows = rows.slice(appendStart(previous.tail, tail));
         if (!newRows.length) continue;
         let sequence = previous.sequence;
+        let captures = 0;
         const occurredAt = new Date(this.clock()).toISOString();
         for (const row of newRows) {
           sequence += 1;
           if (row.direction !== 'incoming' || row.kind === 'system') continue;
-          const mentioned = chat.kind === 'group' && row.kind === 'text' && groupWake(row.text, chat.wakeWords);
+          let asset = row.kind === 'text' ? null : { segment: { type: row.kind, unavailable: 'MEDIA_NOT_CAPTURED' } };
+          if (asset && captures < 2 && retrievable.has(row.kind) && !cancel.aborted) {
+            captures += 1;
+            try { asset = await this.attachment(chat, row, cancel); }
+            catch (error) {
+              asset.segment.unavailable = error.code === 'WECHAT_PERSONAL_' + mediaRowUnverified
+                ? mediaRowUnverified : 'MEDIA_READ_FAILED';
+              onError(error);
+            }
+          }
           events.push({
             platform: 'wechat-personal', id: digest([chat.id, previous.generation, sequence, row.fingerprint]),
             conversationId: chat.id, actorId: (chat.kind === 'private' ? 'ui-peer:' : 'ui-group:') + chat.id,
-            occurredAt, timestampSource: 'observed', text: row.kind === 'text' ? row.text : '', media: [],
-            mentioned, observe: row.kind !== 'text' || (chat.kind === 'group' && !mentioned),
-            ...(row.kind === 'text' ? {} : { segments: [{ type: row.kind }], mediaUnavailable: 1 })
+            chatKind: chat.kind,
+            occurredAt, timestampSource: 'observed', text: row.kind === 'text' ? row.text : '',
+            media: asset?.media ? [asset.media] : [],
+            ...(asset ? { segments: [asset.segment], mediaUnavailable: asset.media ? 0 : 1 } : {}),
+            ...(asset?.note ? { mediaNotes: [asset.note] } : {})
           });
         }
         this.pendingCursors.push({ id: chat.id, generation: previous.generation, sequence, tail });
@@ -177,7 +210,7 @@ export class WeChatPersonalAdapter {
   async send(event, reply) {
     const chat = this.chats.get(event?.conversationId);
     if (!this.allowWrites || event?.platform !== 'wechat-personal' || !chat || event.observe ||
-        (chat.kind === 'group' && event.mentioned !== true) || typeof reply?.text !== 'string' ||
+        (event.chatKind !== undefined && event.chatKind !== chat.kind) || typeof reply?.text !== 'string' ||
         !reply.text.trim() || Buffer.byteLength(reply.text) > 3500 || reply.media?.length) {
       throw operationError('WECHAT_PERSONAL_WRITE_NOT_AUTHORIZED');
     }

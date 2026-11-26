@@ -34,13 +34,20 @@ function similar(left, right) {
   return indexText(right).features.reduce((sum, [key, weight]) => sum + (a.get(key) ?? 0) * weight, 0);
 }
 
-export function parseDerived(text, sourceIds) {
+export function derivedCandidates(db, { platform, conversationId }) {
+  return db.prepare(`SELECT m.id, m.kind, m.title, m.value, m.state FROM derived_memory m
+    WHERE m.platform=? AND m.conversation_id=? AND ${eligible}
+    ORDER BY m.updated_at DESC, m.id DESC LIMIT 30`).all(platform, conversationId);
+}
+
+export function parseDerived(text, sourceIds, matchedCandidates = []) {
   let parsed;
   try { parsed = JSON.parse(text); }
   catch { throw operationError('ROLLOVER_MEMORY_INVALID', 'retryable'); }
   if (!Array.isArray(parsed?.entries) || parsed.entries.length > 12) {
     throw operationError('ROLLOVER_MEMORY_INVALID', 'retryable');
   }
+  const matches = new Map(matchedCandidates.map(item => [item.id, item.kind]));
   return parsed.entries.flatMap(row => {
     if (!kinds.has(row?.kind) || typeof row.title !== 'string' || !row.title.trim() || row.title.length > 90 ||
         typeof row.value !== 'string' || !row.value.trim() || row.value.length > 320 ||
@@ -51,7 +58,8 @@ export function parseDerived(text, sourceIds) {
     }
     if (classifySensitivity(row.title + '\n' + row.value) !== 'normal') return [];
     return [{ kind: row.kind, title: row.title, value: row.value, sources: [...new Set(row.sources)],
-      state: row.state ?? 'open' }];
+      state: row.state ?? 'open', ...(Number.isSafeInteger(row.match) && matches.get(row.match) === row.kind
+        ? { match: row.match } : {}) }];
   });
 }
 
@@ -60,6 +68,8 @@ export function saveDerived(db, event, rows, threshold, now) {
     WHERE platform=? AND conversation_id=? AND kind=? AND ${eligible} ORDER BY updated_at DESC LIMIT 120`);
   const existing = db.prepare(`SELECT m.id FROM derived_memory m WHERE platform=? AND conversation_id=?
     AND kind=? AND key=?`);
+  const verifiedMatch = db.prepare(`SELECT m.key FROM derived_memory m WHERE platform=? AND conversation_id=?
+    AND kind=? AND m.id=? AND ${eligible}`);
   const save = db.prepare(`INSERT INTO derived_memory(platform,conversation_id,kind,key,title,value,state,first_at,updated_at)
     VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(platform,conversation_id,kind,key) DO UPDATE SET
     title=excluded.title, value=excluded.value, state=excluded.state, updated_at=excluded.updated_at RETURNING id`);
@@ -68,9 +78,13 @@ export function saveDerived(db, event, rows, threshold, now) {
     let key = fingerprint(row.title);
     const scope = [event.platform, event.conversationId, row.kind];
     if (!existing.get(...scope, key)) {
-      const matches = candidates.all(...scope).map(item => ({ ...item, score: similar(row.title, item.title) }))
-        .filter(item => item.score >= threshold).sort((a, b) => b.score - a.score);
-      if (matches.length) key = matches[0].key;
+      const matched = row.match === undefined ? null : verifiedMatch.get(...scope, row.match);
+      if (matched) key = matched.key;
+      else {
+        const matches = candidates.all(...scope).map(item => ({ ...item, score: similar(row.title, item.title) }))
+          .filter(item => item.score >= threshold).sort((a, b) => b.score - a.score);
+        if (matches.length) key = matches[0].key;
+      }
     }
     const { id } = save.get(...scope, key, row.title, row.value, row.state, now, now);
     for (const episodeId of row.sources) source.run(id, episodeId);

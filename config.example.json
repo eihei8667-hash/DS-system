@@ -9,14 +9,22 @@
     "visionConsent": { "confirmed": false, "scopes": [] },
     "thinking": false
   },
-  "sessions": { "tokenBudget": 8000, "openingRecent": 6, "maxReplyTokens": 512 },
-  "memory": { "recentLimit": 8, "relatedLimit": 5, "searchLimit": 180, "deriveOnRotate": true, "semanticThreshold": 0.82 },
+  "sessions": {
+    "tokenBudget": null,
+    "privateTokenBudget": 16000,
+    "groupTokenBudget": 8000,
+    "taskTokenBudget": 12000,
+    "idleMinutes": 30,
+    "openingRecent": 6,
+    "maxReplyTokens": 512
+  },
+  "memory": { "recentLimit": 8, "relatedLimit": 5, "searchLimit": 180, "deriveOnIdle": true, "deriveOnRotate": null, "semanticThreshold": 0.82 },
   "automation": {
     "timezone": "UTC",
     "quietHours": null,
-    "modelRequestsPerDay": 60,
-    "estimatedTokensPerDay": 150000,
-    "sendsPerDay": 60,
+    "modelRequestsPerDay": 300,
+    "estimatedTokensPerDay": 6000000,
+    "sendsPerDay": 200,
     "taskRunsPerDay": 24
   },
   "media": {
@@ -28,9 +36,9 @@
   "qq": {
     "enabled": false,
     "selfId": "",
-    "endpoint": "http://127.0.0.1:5700",
-    "eventWebSocket": "",
-    "mediaOrigins": [],
+    "endpoint": "http://127.0.0.1:3000",
+    "eventWebSocket": "ws://127.0.0.1:3001",
+    "mediaOrigins": ["https://multimedia.nt.qq.com.cn"],
     "conversations": [],
     "listenGroups": [],
     "quoteReplies": false,
@@ -51,6 +59,8 @@
     "enableComments": false,
     "allowWrites": false,
     "allowDynamicPublish": false,
+    "allowDynamicReplies": false,
+    "allowDanmaku": false,
     "allowFavorites": false,
     "favoriteFolderId": "",
     "discovery": {
@@ -79,6 +89,8 @@
     "endpoint": "http://127.0.0.1:6201",
     "pollSeconds": 30,
     "chats": [],
+    "captureMedia": true,
+    "mediaTextScopes": [],
     "allowWrites": false
   }
 }

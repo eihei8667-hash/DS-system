@@ -71,12 +71,19 @@ export function loadConfig({ env = process.env, filename } = {}) {
       ((scope.platform === 'qq' && Array.isArray(qq.conversations) && qq.conversations.includes(scope.conversationId)) ||
        (scope.platform === 'wechat' && Array.isArray(wechat.conversations) && wechat.conversations.includes(scope.conversationId)) ||
        (scope.platform === 'qq-official' && Array.isArray(qqOfficial.conversations) &&
-        qqOfficial.conversations.includes(scope.conversationId)))) &&
+        qqOfficial.conversations.includes(scope.conversationId)) ||
+       (scope.platform === 'wechat-personal' && Array.isArray(wechatPersonal.chats) &&
+        wechatPersonal.chats.some(chat => chat?.id === scope.conversationId)))) &&
     (!model.vision || (visionConsent.confirmed && visionConsent.scopes.length > 0)), 'CONFIG_VISION_CONSENT_REQUIRED');
-  ensure(integer(sessions.tokenBudget, 1024, 32768) && integer(sessions.openingRecent, 0, 30) &&
-    integer(sessions.maxReplyTokens, 32, Math.floor(sessions.tokenBudget / 2)), 'CONFIG_SESSION_INVALID');
+  const sessionBudgets = [sessions.privateTokenBudget, sessions.groupTokenBudget, sessions.taskTokenBudget];
+  ensure((sessions.tokenBudget === null || integer(sessions.tokenBudget, 1024, 32768)) &&
+    sessionBudgets.every(value => integer(value, 1024, 32768)) && integer(sessions.idleMinutes, 1, 1440) &&
+    integer(sessions.openingRecent, 0, 30) &&
+    integer(sessions.maxReplyTokens, 32, Math.floor(Math.min(sessions.tokenBudget ?? Infinity, ...sessionBudgets) / 2)),
+  'CONFIG_SESSION_INVALID');
   ensure(integer(memory.recentLimit, 0, 30) && integer(memory.relatedLimit, 0, 20) &&
-    integer(memory.searchLimit, 1, 1000) && typeof memory.deriveOnRotate === 'boolean' &&
+    integer(memory.searchLimit, 1, 1000) && typeof memory.deriveOnIdle === 'boolean' &&
+    (memory.deriveOnRotate === null || typeof memory.deriveOnRotate === 'boolean') &&
     typeof memory.semanticThreshold === 'number' && memory.semanticThreshold >= 0.4 && memory.semanticThreshold <= 1,
   'CONFIG_MEMORY_INVALID');
   try {
@@ -88,17 +95,20 @@ export function loadConfig({ env = process.env, filename } = {}) {
     (object(quietHours) && Object.keys(quietHours).length === 2 && integer(quietHours.start, 0, 23) &&
       integer(quietHours.end, 0, 23) && quietHours.start !== quietHours.end)) &&
     integer(automation.modelRequestsPerDay, 1, 10000) &&
-    integer(automation.estimatedTokensPerDay, sessions.tokenBudget, 100_000_000) &&
+    integer(automation.estimatedTokensPerDay, 1024, 100_000_000) &&
     integer(automation.sendsPerDay, 1, 10000) && integer(automation.taskRunsPerDay, 1, 10000), 'CONFIG_AUTOMATION_INVALID');
   ensure(integer(media.retentionDays, 1, 365) && integer(media.conversationBytes, 1, 16 * 1024 ** 3) &&
     integer(media.globalBytes, media.conversationBytes, 64 * 1024 ** 3), 'CONFIG_MEDIA_INVALID');
   ensure(Array.isArray(tasks) && tasks.length <= 32 && tasks.every(task => object(task) &&
     Object.keys(task).every(key => ['id', 'type', 'intervalMinutes', 'dailyLimit', 'enabled', 'payload', 'localHour'].includes(key)) &&
     /^[a-z][a-z0-9_-]{0,63}$/.test(task.id ?? '') &&
-    /^bili\.(browse|rate|favorite|share|revisit|dynamic-draft)$/.test(task.type ?? '') &&
+    /^bili\.(browse|rate|favorite|share|share-delivery|revisit|dynamic-draft)$/.test(task.type ?? '') &&
     integer(task.intervalMinutes, 1, 7 * 24 * 60) && integer(task.dailyLimit, 1, 200) &&
     typeof task.enabled === 'boolean' && (task.payload === undefined || object(task.payload)) &&
-    (task.localHour === undefined || integer(task.localHour, 0, 23))) &&
+    (task.localHour === undefined || integer(task.localHour, 0, 23)) &&
+    (task.type !== 'bili.share-delivery' || !task.enabled ||
+      (qq.enabled && integer(task.localHour, 0, 23) && /^group:[1-9][0-9]{0,15}$/.test(task.payload?.group ?? '') &&
+       Array.isArray(qq.conversations) && qq.conversations.includes(task.payload.group)))) &&
     new Set(tasks.map(task => task.id)).size === tasks.length &&
     (!tasks.some(task => task.enabled) || bili.enabled === true), 'CONFIG_TASKS_INVALID');
   const secrets = {
@@ -116,7 +126,8 @@ export function loadConfig({ env = process.env, filename } = {}) {
   };
   ensure(Object.values(secrets).every(value => value === undefined || envString(value)), 'CONFIG_SECRET_INVALID');
   ensure([qq.enabled, qq.quoteReplies, qq.mentionSender, qq.allowRecall, bili.enabled, wechat.enabled, bili.enableComments, bili.allowWrites,
-    bili.allowDynamicPublish, bili.allowFavorites, wechat.allowWrites].every(value => typeof value === 'boolean'),
+    bili.allowDynamicPublish, bili.allowDynamicReplies, bili.allowDanmaku, bili.allowFavorites, wechat.allowWrites]
+    .every(value => typeof value === 'boolean'),
   'CONFIG_PLATFORM_INVALID');
   ensure(configUrl(qq.endpoint, { onlyLocal: true }) && Array.isArray(qq.mediaOrigins) &&
     qq.mediaOrigins.length <= 24 &&
@@ -131,7 +142,7 @@ export function loadConfig({ env = process.env, filename } = {}) {
   'CONFIG_QQ_INVALID');
   if (qq.enabled) {
     ensure(/^[1-9][0-9]{0,15}$/.test(qq.selfId) && qq.conversations.length > 0 &&
-      (qq.eventWebSocket ? /^[\x21-\x7e]{16,512}$/.test(secrets.qqWebSocket ?? secrets.qqAccess ?? '') :
+      (qq.eventWebSocket ? /^[\x21-\x7e]{16,512}$/.test(secrets.qqWebSocket || secrets.qqAccess || '') :
         secrets.qqWebhook?.length >= 24) && secrets.qqAccess?.length >= 16, 'CONFIG_QQ_AUTH_REQUIRED');
   }
   ensure(typeof qqOfficial.enabled === 'boolean' && typeof qqOfficial.sandbox === 'boolean' &&
@@ -143,13 +154,12 @@ export function loadConfig({ env = process.env, filename } = {}) {
   if (qqOfficial.enabled) ensure(/^\d{5,24}$/.test(qqOfficial.appId ?? '') && qqOfficial.conversations.length &&
     /^[A-Za-z0-9_-]{16,128}$/.test(secrets.qqOfficialSecret ?? ''), 'CONFIG_QQ_OFFICIAL_AUTH_REQUIRED');
   ensure(integer(bili.pollSeconds, 30, 3600) &&
-    (!bili.allowDynamicPublish || bili.allowWrites) &&
+    (!(bili.allowDynamicPublish || bili.allowDynamicReplies || bili.allowDanmaku) || bili.allowWrites) &&
     (!bili.allowFavorites || (bili.allowWrites && /^[1-9][0-9]{0,19}$/.test(bili.favoriteFolderId))),
   'CONFIG_BILI_INVALID');
   if (bili.enabled) {
     ensure(/^[1-9][0-9]{0,19}$/.test(bili.selfId) &&
       (bili.ownerId === '' || /^[1-9][0-9]{0,19}$/.test(bili.ownerId)) &&
-      (bili.enableComments || bili.ownerId || bili.allowDynamicPublish || tasks.some(task => task.enabled)) &&
       secrets.biliCookie, 'CONFIG_BILI_AUTH_REQUIRED');
   }
   ensure(Array.isArray(wechat.conversations) && wechat.conversations.length <= 500 &&
@@ -162,8 +172,11 @@ export function loadConfig({ env = process.env, filename } = {}) {
       (!wechat.allowWrites || secrets.wechatAppSecret), 'CONFIG_WECHAT_AUTH_REQUIRED');
   }
   ensure(typeof wechatPersonal.enabled === 'boolean' && typeof wechatPersonal.allowWrites === 'boolean' &&
+    typeof wechatPersonal.captureMedia === 'boolean' && Array.isArray(wechatPersonal.mediaTextScopes) &&
     integer(wechatPersonal.pollSeconds, 15, 600) && Array.isArray(wechatPersonal.chats) &&
     wechatPersonal.chats.length <= 12 &&
+    wechatPersonal.mediaTextScopes.length <= 12 && wechatPersonal.mediaTextScopes.every(scope =>
+      typeof scope === 'string' && wechatPersonal.chats.some(chat => chat?.id === scope)) &&
     /^http:\/\/(?:127\.0\.0\.1|\[::1\]):[0-9]{1,5}\/?$/.test(wechatPersonal.endpoint),
   'CONFIG_WECHAT_PERSONAL_INVALID');
   if (wechatPersonal.enabled) ensure(wechatPersonal.chats.length > 0 &&

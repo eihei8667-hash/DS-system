@@ -4,7 +4,7 @@ import { lstat, mkdir, open } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { BiliDiscovery } from '../adapters/bili-discovery.mjs';
+import { BiliDiscovery } from '../core/bili-tasks.mjs';
 import { acquireWorker } from '../core/automation.mjs';
 import { operationError, safeCode } from '../core/errors.mjs';
 

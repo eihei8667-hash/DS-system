@@ -63,7 +63,7 @@ export async function deliver(socket, event, reply, reserve) {
   const limits = socket.capabilities(event);
   const parts = splitText(reply.text, limits.textBytes);
   const media = reply.media ?? [];
-  if (parts.length > 5 || (parts.length > 1 && media.length) || (media.length && !limits.media)) {
+  if (parts.length > (limits.maxParts ?? 5) || (parts.length > 1 && media.length) || (media.length && !limits.media)) {
     throw operationError('OUTPUT_FORMAT_UNSUPPORTED');
   }
   reserve(parts.length);

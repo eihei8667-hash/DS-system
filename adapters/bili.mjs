@@ -5,6 +5,7 @@ const WEB = 'https://api.bilibili.com';
 const IM = 'https://api.vc.bilibili.com';
 const SITE = 'https://www.bilibili.com';
 const DYNAMIC = 'https://t.bilibili.com';
+const LIVE = 'https://api.live.bilibili.com';
 const COMMENT_TYPES = new Set([1, 11, 17]);
 const BV = /^BV[A-Za-z0-9]{10}$/;
 const API_TIMEOUT = 8_000;
@@ -46,6 +47,20 @@ function listItems(value) {
 
 function metric(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function decodeDanmakuText(value) {
+  const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  return value.replace(/&(amp|lt|gt|quot|apos|#([0-9]{1,7})|#x([a-f0-9]{1,6}));/gi,
+    (reference, entity, decimal, hex) => {
+      if (decimal === undefined && hex === undefined) return named[entity] ?? reference;
+      const code = decimal === undefined ? Number.parseInt(hex, 16) : Number(decimal);
+      if ([9, 10, 13].includes(code) || (code >= 32 && code <= 0xd7ff) ||
+          (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff)) {
+        return String.fromCodePoint(code);
+      }
+      return reference;
+    });
 }
 
 function publicUrl(path, query = {}) {
@@ -165,6 +180,7 @@ export class BiliAdapter {
   #catalogPending;
 
   constructor({ cookie, selfId, ownerId, enableComments = false, allowWrites = false, allowDynamicPublish = false,
+    allowDanmaku = false, allowDynamicReplies = false,
     allowFavorites = false, favoriteFolderId = '', protectedIds = [], maxInboundAgeMs = 10 * 60_000,
     fetchImpl = fetch, now = Date.now, timeoutMs = API_TIMEOUT } = {}) {
     const auth = cookieParts(cookie);
@@ -183,6 +199,8 @@ export class BiliAdapter {
     this.enableComments = enableComments === true;
     this.allowWrites = allowWrites === true;
     this.allowDynamicPublish = allowDynamicPublish === true;
+    this.allowDanmaku = allowDanmaku === true;
+    this.allowDynamicReplies = allowDynamicReplies === true;
     this.allowFavorites = allowFavorites === true;
     this.favoriteFolderId = exactId(favoriteFolderId);
     if (this.allowFavorites && (!this.allowWrites || !this.favoriteFolderId)) {
@@ -359,6 +377,81 @@ export class BiliAdapter {
     });
   }
 
+  async dynamic(id, { signal } = {}) {
+    id = checkedId(id);
+    await this.#catalogIdentity(signal);
+    const { item } = await this.#call(publicUrl('/x/polymer/web-dynamic/v1/detail', { id }),
+      { site: DYNAMIC, signal }) ?? {};
+    const author = exactId(item?.modules?.module_author?.mid);
+    const basic = item?.basic;
+    const oid = exactId(basic?.comment_id_str ?? basic?.comment_id);
+    const type = Number(basic?.comment_type);
+    if (exactId(item?.id_str ?? item?.id) !== id || !author || !oid || ![11, 17].includes(type)) {
+      throw biliError('BILI_DYNAMIC_TARGET_UNVERIFIED');
+    }
+    const dynamic = item.modules?.module_dynamic;
+    const text = dynamic?.desc?.text ?? dynamic?.major?.opus?.summary?.text ??
+      dynamic?.major?.archive?.title ?? dynamic?.major?.opus?.title;
+    if (typeof text !== 'string' || !text.trim() || text.length > 12000) throw biliError('BILI_DYNAMIC_TEXT_UNAVAILABLE');
+    return { id, author, oid, type, text };
+  }
+
+  async videoPart(bvid, page = 1, { signal } = {}) {
+    bvid = checkedBvid(bvid);
+    boundedInteger(page, 1, 1000);
+    await this.#catalogIdentity(signal);
+    const data = await this.#call(publicUrl('/x/web-interface/view', { bvid }), { signal });
+    const part = listItems(data?.pages).find(row => row.page === page);
+    const cid = exactId(part?.cid_str ?? part?.cid);
+    const aid = exactId(data?.aid_str ?? data?.aid);
+    const durationSeconds = metric(part?.duration);
+    if (data?.bvid !== bvid || !cid || !aid || !durationSeconds) throw biliError('BILI_VIDEO_PAGE_UNVERIFIED');
+    return { bvid, aid, cid, page, durationSeconds, title: this.#publicText(data.title, 200) };
+  }
+
+  async danmaku(bvid, { page = 1, limit = 30, fromMs = 0, toMs = Number.MAX_SAFE_INTEGER, signal } = {}) {
+    boundedInteger(limit, 1, 100);
+    boundedInteger(fromMs, 0, Number.MAX_SAFE_INTEGER);
+    boundedInteger(toMs, fromMs, Number.MAX_SAFE_INTEGER);
+    const part = await this.videoPart(bvid, page, { signal });
+    const endpoint = publicUrl('/x/v1/dm/list.so', { oid: part.cid });
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    let content;
+    try {
+      const response = await this.fetchImpl(endpoint, {
+        redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+      });
+      if (!response.ok) { await response.body?.cancel(); throw new Error(); }
+      content = new TextDecoder('utf-8', { fatal: true }).decode(await readBounded(response, 2 * 1024 * 1024));
+    } catch { throw biliError('BILI_DANMAKU_READ_FAILED', 'retryable'); }
+    if (/<!DOCTYPE|<!ENTITY/i.test(content) || !/<i[\s>]/.test(content)) throw biliError('BILI_DANMAKU_FORMAT');
+    const messages = [];
+    const entries = content.matchAll(/<d\s+p="([^"<]{1,240})">([^<]{0,2000})<\/d>/g);
+    for (const [, coordinate, item] of entries) {
+      const seconds = Number(coordinate.split(',')[0]);
+      if (!Number.isFinite(seconds) || seconds < 0 || seconds > part.durationSeconds + 1) continue;
+      const atMs = Math.round(seconds * 1000);
+      if (atMs < fromMs || atMs > toMs) continue;
+      messages.push({ atMs, text: decodeDanmakuText(item) });
+      if (messages.length === limit) break;
+    }
+    return { ...part, messages };
+  }
+
+  async liveDanmaku(room, { limit = 20, signal } = {}) {
+    room = checkedId(room);
+    boundedInteger(limit, 1, 30);
+    const detail = await this.#call(`${LIVE}/room/v1/Room/get_info?room_id=${room}`, { signal });
+    const canonical = exactId(detail?.room_id);
+    if (!canonical) throw biliError('BILI_LIVE_ROOM_UNVERIFIED');
+    const data = await this.#call(`${LIVE}/xlive/web-room/v1/dM/gethistory?roomid=${canonical}&room_type=0`,
+      { referer: `https://live.bilibili.com/${canonical}`, signal });
+    if (!Array.isArray(data?.room)) throw biliError('BILI_DANMAKU_FORMAT');
+    return { room: canonical, title: this.#publicText(detail.title, 200), live: detail.live_status === 1,
+      messages: data.room.slice(-limit).flatMap(row => typeof row?.text === 'string' && row.text.length <= 500
+        ? [{ text: row.text, at: typeof row.timeline === 'string' ? row.timeline.slice(0, 32) : null }] : []) };
+  }
+
   async favorite(bvid, { signal, beforeWrite = () => {} } = {}) {
     if (!this.allowFavorites || !this.allowWrites || !this.favoriteFolderId) {
       throw biliError('BILI_FAVORITES_DISABLED', 'rejected');
@@ -522,12 +615,55 @@ export class BiliAdapter {
 
   async send(event, reply, options = {}) {
     if (!this.allowWrites) throw biliError('BILI_WRITES_DISABLED', 'rejected');
-    if (event?.platform !== 'bili' || !['dm', 'comment'].includes(event.target?.kind)) {
+    if (event?.platform !== 'bili' || !['dm', 'comment', 'dynamic-root', 'video-danmaku', 'live-danmaku'].includes(event.target?.kind)) {
       throw biliError('BILI_DESTINATION_REJECTED', 'rejected');
     }
-    const text = replyText(reply, event.target.kind === 'dm' ? 300 : 1000);
+    const max = { dm: 300, comment: 1000, 'dynamic-root': 1000, 'video-danmaku': 60, 'live-danmaku': 20 };
+    const text = replyText(reply, max[event.target.kind]);
+    if (event.target.kind.endsWith('danmaku') && /[\r\n]/.test(text)) throw biliError('BILI_DANMAKU_SINGLE_LINE');
     this.#guardText(text);
-    return event.target.kind === 'dm' ? this.#sendDm(event, text, options) : this.#sendComment(event, text, options);
+    if (event.target.kind === 'dm') return this.#sendDm(event, text, options);
+    if (event.target.kind === 'comment') return this.#sendComment(event, text, options);
+    return this.#sendPublicAction(event, text, options.signal);
+  }
+
+  async #sendPublicAction(event, text, signal) {
+    const { target } = event;
+    if (target.kind === 'dynamic-root') {
+      if (!this.allowDynamicReplies || event.id !== `dynamic-root:${target.id}`) throw biliError('BILI_DYNAMIC_REPLY_DISABLED');
+      const liveTarget = await this.dynamic(target.id, { signal });
+      if (liveTarget.author !== event.actorId || liveTarget.author === this.selfId ||
+          liveTarget.oid !== target.oid || liveTarget.type !== target.type) throw biliError('BILI_DYNAMIC_TARGET_CHANGED');
+      const account = await this.#account(signal);
+      const form = { type: target.type, oid: target.oid, root: '0', parent: '0', message: text, plat: '1', csrf: this.#csrf };
+      const { signature, wts } = wbiQuery(form, account, this.now());
+      const data = await this.#call(`${WEB}/x/v2/reply/add?w_rid=${signature}&wts=${wts}`,
+        { form, referer: `${DYNAMIC}/${target.id}`, signal });
+      return replyReceipt(data?.rpid_str ?? data?.rpid);
+    }
+    if (!this.allowDanmaku) throw biliError('BILI_DANMAKU_WRITE_DISABLED');
+    await this.#account(signal);
+    if (target.kind === 'video-danmaku') {
+      const part = await this.videoPart(target.bvid, target.page, { signal });
+      if (target.cid !== part.cid || event.id !== `video-danmaku:${part.cid}:${target.progress}` ||
+          !Number.isSafeInteger(target.progress) || target.progress < 0 || target.progress >= part.durationSeconds * 1000) {
+        throw biliError('BILI_DANMAKU_TARGET_CHANGED');
+      }
+      const data = await this.#call(`${WEB}/x/v2/dm/post`, { signal, referer: `${SITE}/video/${part.bvid}/`,
+        form: { type: 1, oid: part.cid, msg: text, progress: target.progress, color: 16777215,
+          fontsize: 25, pool: 0, mode: 1, plat: 1, rnd: this.now(), csrf: this.#csrf } });
+      return replyReceipt(data?.dmid_str ?? data?.dmid);
+    }
+    const room = checkedId(target.room);
+    const live = await this.#call(`${LIVE}/room/v1/Room/get_info?room_id=${room}`, { signal });
+    if (exactId(live?.room_id) !== room || live.live_status !== 1 || !event.id.startsWith(`live-danmaku:${room}:`)) {
+      throw biliError('BILI_DANMAKU_TARGET_CHANGED');
+    }
+    await this.#call(`${LIVE}/msg/send`, { signal, site: 'https://live.bilibili.com',
+      referer: `https://live.bilibili.com/${room}`,
+      form: { roomid: room, msg: text, rnd: Math.floor(this.now()/1000), fontsize: 25, color: 16777215,
+        mode: 1, bubble: 0, room_type: 0, csrf: this.#csrf, csrf_token: this.#csrf } });
+    return { id: null };
   }
 
   async publishDynamic(reply, { signal } = {}) {

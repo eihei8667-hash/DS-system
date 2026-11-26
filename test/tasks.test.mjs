@@ -82,6 +82,27 @@ test('task retries obey shared daily limits, quiet hours and the configured loca
   });
 });
 
+test('a scheduled write keeps its retry key and waits for the next allowed local hour', async t => {
+  const local = await fixture(t, { timezone: 'America/New_York' });
+  const keys = [];
+  const scheduler = local.open().register('bili.share-delivery', {
+    write: true,
+    run: job => {
+      keys.push(job.idempotencyKey);
+      if (keys.length === 1) throw operationError('QQ_NOT_REACHED', 'retryable');
+    }
+  }).define({ id: 'evening-share', type: 'bili.share-delivery', intervalMs: 60 * minute, dailyLimit: 1, localHour: 23 });
+  local.advance(14 * minute + 59_000);
+  assert.equal(await scheduler.tick(), true);
+  local.advance(minute);
+  assert.equal(await scheduler.tick(), false);
+  assert.equal(scheduler.status().counts.queued, 1);
+  local.advance(23 * 60 * minute);
+  assert.equal(await scheduler.tick(), true);
+  assert.deepEqual(keys, [keys[0], keys[0]]);
+  assert.equal(await scheduler.tick(), false);
+});
+
 test('writes stop at an ambiguous delivery and require a verified manual resolution', async t => {
   const logs = [];
   const local = await fixture(t, { log: (...entry) => logs.push(entry) });

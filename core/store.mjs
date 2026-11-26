@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { indexText } from './memory.mjs';
 import { classifySensitivity } from './sensitivity.mjs';
-import { derivedSchema, recallDerived, saveDerived } from './derived-memory.mjs';
+import { derivedCandidates, derivedSchema, recallDerived, saveDerived } from './derived-memory.mjs';
 
 const SCHEMA = `
 CREATE TABLE episodes (
@@ -125,6 +125,22 @@ CREATE TABLE personal_wechat_cursors (
 PRAGMA user_version = 3;
 `;
 
+const SCHEMA_V5 = `
+ALTER TABLE sessions ADD COLUMN last_activity_at TEXT;
+ALTER TABLE sessions ADD COLUMN derived_at TEXT;
+ALTER TABLE sessions ADD COLUMN idle_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN idle_after INTEGER NOT NULL DEFAULT 0;
+UPDATE sessions SET last_activity_at=COALESCE(
+  (SELECT MAX(e.recorded_at) FROM session_turns st JOIN episodes e ON e.id=st.episode_id WHERE st.session_id=sessions.id),
+  opened_at), derived_at=sealed_at;
+CREATE INDEX sessions_idle_candidates ON sessions(last_activity_at, idle_after) WHERE sealed_at IS NULL;
+CREATE INDEX sessions_unprocessed_scope ON sessions(platform, conversation_id, id) WHERE derived_at IS NULL;
+PRAGMA user_version = 5;
+`;
+
+const NO_ACTIVE_DELIVERIES = `NOT EXISTS (SELECT 1 FROM deliveries pending
+  WHERE pending.platform=s.platform AND pending.conversation_id=s.conversation_id
+    AND pending.stage IN ('queued','planning','ready','sending'))`;
 const PROMPT_EPISODE = "e.sensitivity = 'normal' AND e.forgotten = 0";
 const DELIVERED = "(d.stage = 'sent' OR (d.stage = 'skipped' AND d.reason_code = 'IMPORTED'))";
 // Read via BLOB for Node 24 releases whose SQLite TEXT conversion stops at U+0000.
@@ -231,7 +247,7 @@ export class Store {
       this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA trusted_schema = OFF;');
       this.transaction(() => {
         const { user_version: version } = this.db.prepare('PRAGMA user_version').get();
-        if (version > 4) throw new Error('Unsupported database schema version');
+        if (version > 5) throw new Error('Unsupported database schema version');
         if (version === 0) this.db.exec(SCHEMA);
         if (version < 2) {
           this.db.exec(SCHEMA_V2);
@@ -239,6 +255,7 @@ export class Store {
         }
         if (version < 3) this.db.exec(SCHEMA_V3);
         if (version < 4) this.db.exec(derivedSchema);
+        if (version < 5) this.db.exec(SCHEMA_V5);
       });
     } catch (error) {
       this.db.close();
@@ -357,11 +374,15 @@ export class Store {
   finishTurn(episodeId) {
     // An operator may retry an older terminal failure after its window has closed.
     // Preserve the reply in memory while leaving a sealed window unchanged.
-    this.db.prepare(`
+    const inserted = this.db.prepare(`
       INSERT INTO session_turns (session_id, episode_id)
       SELECT s.id, d.episode_id FROM deliveries d JOIN sessions s ON s.id = d.session_id
       WHERE d.episode_id = ? AND s.sealed_at IS NULL
     `).run(episodeId);
+    if (inserted.changes) this.db.prepare(`
+      UPDATE sessions SET last_activity_at=?, idle_failures=0, idle_after=0
+      WHERE id=(SELECT session_id FROM session_turns WHERE episode_id=?)
+    `).run(this.nowIso(), episodeId);
     this.reindexEpisode(episodeId);
   }
 
@@ -430,6 +451,8 @@ export class Store {
           WHERE d.episode_id = ? AND s.platform = d.platform AND s.conversation_id = d.conversation_id AND s.sealed_at IS NULL
         `).get(episodeId);
         if (!assigned) throw new Error('Session is unavailable for this episode');
+        this.db.prepare('UPDATE sessions SET last_activity_at=?, idle_failures=0, idle_after=0 WHERE id=?')
+          .run(this.nowIso(), sessionId);
       }
       this.db.prepare('INSERT INTO replies (episode_id, reply_json, sensitivity) VALUES (?, ?, ?)').run(episodeId, replyJson, sensitivity);
       return true;
@@ -844,20 +867,67 @@ export class Store {
       .get(event.platform, event.conversationId)?.id ?? null;
   }
 
-  openSession(event, previousSessionId, derived = [], threshold = 0.82) {
+  openSession(event, previousSessionId) {
     return this.transaction(() => {
       const active = this.activeSession(event);
       if (active !== previousSessionId) throw new Error('Active session changed during planning');
       const now = this.nowIso();
-      if (active !== null && derived.length) saveDerived(this.db, event, derived, threshold, now);
       if (active !== null) this.db.prepare('UPDATE sessions SET sealed_at = ? WHERE id = ?').run(now, active);
-      return this.db.prepare('INSERT INTO sessions (platform, conversation_id, opened_at) VALUES (?, ?, ?) RETURNING id')
-        .get(event.platform, event.conversationId, now).id;
+      return this.db.prepare(`INSERT INTO sessions (platform, conversation_id, opened_at, last_activity_at)
+        VALUES (?, ?, ?, ?) RETURNING id`).get(event.platform, event.conversationId, now, now).id;
     });
   }
 
   derivedFor(event) {
     return recallDerived(this.db, event);
+  }
+
+  idleWindow(idleMs, platforms) {
+    if (!platforms.length) return null;
+    const row = this.db.prepare(`
+      SELECT s.id AS sessionId, s.platform, s.conversation_id AS conversationId, s.last_activity_at AS activity,
+        s.idle_failures AS failures
+      FROM sessions s WHERE s.sealed_at IS NULL AND s.last_activity_at<=? AND s.idle_after<=? AND s.idle_failures<3
+        AND s.platform IN (SELECT value FROM json_each(?)) AND ${NO_ACTIVE_DELIVERIES}
+      ORDER BY s.last_activity_at, s.id LIMIT 1
+    `).get(new Date(this.now() - idleMs).toISOString(), this.now(), JSON.stringify(platforms));
+    return row ?? null;
+  }
+
+  idleTurns({ platform, conversationId }) {
+    return this.db.prepare(`
+      SELECT ${EPISODE_COLUMNS} FROM session_turns st JOIN sessions s ON s.id=st.session_id
+      JOIN episodes e ON e.id=st.episode_id ${EPISODE_JOINS}
+      WHERE s.platform=? AND s.conversation_id=? AND s.derived_at IS NULL
+        AND d.stage='sent' AND ${PROMPT_EPISODE}
+      ORDER BY st.id DESC LIMIT 48
+    `).all(platform, conversationId).map(mapEpisode);
+  }
+
+  idleMemoryCandidates(window) {
+    return derivedCandidates(this.db, window);
+  }
+
+  finishIdle(window, rows, threshold) {
+    return this.transaction(() => {
+      const active = this.db.prepare(`
+        SELECT 1 FROM sessions s WHERE s.id=? AND s.sealed_at IS NULL AND s.last_activity_at=?
+          AND ${NO_ACTIVE_DELIVERIES}
+      `).get(window.sessionId, window.activity);
+      if (!active) return false;
+      const now = this.nowIso();
+      if (rows.length) saveDerived(this.db, window, rows, threshold, now);
+      this.db.prepare('UPDATE sessions SET sealed_at=? WHERE id=?').run(now, window.sessionId);
+      this.db.prepare('UPDATE sessions SET derived_at=? WHERE platform=? AND conversation_id=? AND derived_at IS NULL')
+        .run(now, window.platform, window.conversationId);
+      return true;
+    });
+  }
+
+  postponeIdle(window, delayMs, failed = false) {
+    this.db.prepare(`UPDATE sessions SET idle_after=?, idle_failures=idle_failures+?
+      WHERE id=? AND sealed_at IS NULL AND last_activity_at=?`)
+      .run(this.now() + delayMs, Number(failed), window.sessionId, window.activity);
   }
 
   sessionTurns(event, sessionId) {

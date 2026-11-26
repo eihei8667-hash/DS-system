@@ -1,13 +1,22 @@
 """Private, loopback-only adapter for an existing Linux WeChat desktop session."""
 
+import base64
+import codecs
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
+import select
 import stat
+import subprocess
 import time
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import unquote, urlsplit
 
 PROTOCOL = "wechat-personal-atspi-v1"
 ALIAS = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -16,6 +25,22 @@ ATTACHMENTS = {
     "Image": "image", "Photo": "image", "图片": "image", "Animated Stickers": "sticker",
     "Stickers": "sticker", "语音": "voice", "视频": "video", "文件": "file"
 }
+DEFAULT_SELECTORS = {
+    "apps": ["WeChat", "微信", "wechat"],
+    "chats": ["Chats", "会话", "聊天"],
+    "messages": ["Messages", "消息", "聊天记录"],
+    "send": ["发送", "Send"],
+}
+ASSET_SUFFIXES = {
+    "image": {".png", ".jpg", ".jpeg", ".webp", ".gif"},
+    "sticker": {".png", ".jpg", ".jpeg", ".webp", ".gif"},
+    "voice": {".ogg", ".mp3", ".wav", ".m4a", ".silk", ".amr"},
+    "file": None,
+}
+FILE_ATTRIBUTES = ("uri", "file-uri", "file-path")
+MAX_ORIGINAL_BYTES = 4 * 1024 * 1024
+MAX_TEXT_BYTES = 8000
+MAX_NOTE_LENGTH = 1200
 
 
 class Unavailable(Exception):
@@ -56,28 +81,152 @@ def same_row(label, title):
     return label == title or any(label.startswith(title + separator) for separator in (" ", "\n", "\u3000"))
 
 
+def attributes(node):
+    try:
+        return dict(item.split(":", 1) for item in node.getAttributes() if ":" in item)
+    except Exception:
+        return {}
+
+
+def identifies(node, names):
+    if node.name in names:
+        return True
+    try:
+        if node.get_accessible_id() in names:
+            return True
+    except Exception:
+        pass
+    props = attributes(node)
+    return any(props.get(key) in names for key in ("id", "accessible-id", "automation-id", "object-name"))
+
+
+def selector_profile(custom):
+    if not isinstance(custom, dict) or set(custom) - set(DEFAULT_SELECTORS):
+        raise ValueError("Invalid selector profile")
+    result = {**DEFAULT_SELECTORS, **custom}
+    for names in result.values():
+        if (not isinstance(names, list) or not 1 <= len(names) <= 12 or
+                any(not isinstance(name, str) or not name or len(name) > 100 for name in names)):
+            raise ValueError("Invalid selector names")
+    return result
+
+
+def message_kind(role, raw, props):
+    marker = raw.strip()
+    if marker in ATTACHMENTS:
+        return ATTACHMENTS[marker]
+    kind = props.get("media-type") or props.get("message-type")
+    if kind in ASSET_SUFFIXES:
+        return kind
+    if role == "image":
+        return "image"
+    if role in ("push button", "button", "link", "list item"):
+        if re.fullmatch(r"(?:语音|Voice message)[ ：:]*(?:\d{1,3}(?:\s*秒|s|\")?)?", marker, re.I):
+            return "voice"
+        if re.match(r"^(?:文件|File)[：:\n]\s*\S", marker):
+            return "file"
+    return "text"
+
+
+def client_files(props):
+    for key in FILE_ATTRIBUTES:
+        value = props.get(key, "")
+        if not value or len(value) > 2048 or any(ord(char) < 32 for char in value):
+            continue
+        try:
+            if value.startswith("/"):
+                path = Path(value)
+            else:
+                url = urlsplit(value)
+                if url.scheme != "file" or url.netloc or url.query or url.fragment:
+                    continue
+                path = Path(unquote(url.path, errors="strict"))
+            if path.is_absolute() and ".." not in path.parts and "\x00" not in str(path):
+                yield path
+        except (ValueError, UnicodeError):
+            continue
+
+
+def anonymous_identity(props):
+    message_id = props.get("message-id", "")
+    if message_id.strip() and len(message_id) <= 128:
+        return ["id", message_id]
+    paths = sorted(set(map(str, client_files(props))))
+    return ["file", paths[0]] if len(paths) == 1 else None
+
+
+def read_media_file(alias_fd, relative):
+    with ExitStack() as folders:
+        for part in relative.parts[:-1]:
+            alias_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=alias_fd)
+            folders.callback(os.close, alias_fd)
+        fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=alias_fd)
+        folders.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= MAX_ORIGINAL_BYTES:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(MAX_ORIGINAL_BYTES + 1)
+        return data if len(data) == info.st_size else None
+
+
+def local_transcript(executable, suffix, data):
+    try:
+        with TemporaryDirectory(prefix="ds-wechat-asr-") as directory:
+            source = Path(directory) / ("input" + suffix)
+            source.write_bytes(data)
+            deadline = time.monotonic() + 12
+            with subprocess.Popen([executable, str(source)], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+                try:
+                    output = bytearray()
+                    while len(output) <= MAX_TEXT_BYTES:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                            return None
+                        chunk = os.read(process.stdout.fileno(), MAX_TEXT_BYTES + 1 - len(output))
+                        if not chunk:
+                            if process.wait(timeout=max(0, deadline - time.monotonic())) == 0:
+                                return output.decode("utf-8").strip()[:MAX_NOTE_LENGTH]
+                            return None
+                        output.extend(chunk)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        pass
+    return None
+
+
 class Desktop:
-    def __init__(self, api):
+    def __init__(self, api, selectors=None, media_root=None, capture=False, asr=None):
         self.api = api
+        self.selectors = selector_profile(selectors or {})
+        self.media_root = media_root
+        self.capture = capture
+        self.asr = asr
 
     def app(self):
         apps = children(self.api.Registry.getDesktop(0))
-        return unique([node for node in apps if node and node.name in ("WeChat", "微信", "wechat")],
+        return unique([node for node in apps if node and identifies(node, self.selectors["apps"])],
                       "DESKTOP_UNAVAILABLE")
 
     def locate(self, title):
         api = self.api
         nodes = [node for node in walk(self.app()) if visible(node, api.STATE_SHOWING)]
-        chats = unique([node for node in nodes if node.name == "Chats" and node.getRoleName() == "list"],
+        list_roles = ("list", "list box", "tree", "tree table", "table")
+        chats = unique([node for node in nodes if node.getRoleName() in list_roles and
+                        identifies(node, self.selectors["chats"])],
                        "CHAT_UNAVAILABLE")
         rows = [(index, node) for index, node in enumerate(children(chats))
                 if node and same_row(node.name or "", title) and visible(node, api.STATE_SHOWING)]
         index, row = unique(rows, "CHAT_UNAVAILABLE")
         selected = [node for node in children(chats) if node and visible(node, api.STATE_SELECTED)]
-        pane = [node for node in nodes if node.name == "Messages" and node.getRoleName() == "list"]
+        pane = [node for node in nodes if node.getRoleName() in list_roles and identifies(node, self.selectors["messages"])]
         composers = [node for node in nodes if node.name == title and node.getRoleName() == "text"
                      and visible(node, api.STATE_EDITABLE)]
-        buttons = [node for node in nodes if node.name in ("发送", "Send") and node.getRoleName() == "push button"]
+        buttons = [node for node in nodes if node.getRoleName() in ("push button", "button") and
+                   identifies(node, self.selectors["send"])]
         verified = len(selected) == 1 and selected[0] == row and len(pane) == 1 and len(composers) == 1
         return chats, index, row, verified, pane, composers, buttons
 
@@ -104,7 +253,7 @@ class Desktop:
                     return
         raise Unavailable("PANE_STALE")
 
-    def snapshot(self, title):
+    def snapshot(self, title, include_nodes=False):
         current = self.locate(title)
         if not current[3]:
             raise Unavailable("PANE_STALE")
@@ -116,9 +265,19 @@ class Desktop:
                 continue
             raw = node.name or ""
             size = len(raw.encode("utf-8"))
-            if not raw or size > 4000 or TIME_LABEL.fullmatch(raw.strip()):
+            if size > 4000 or TIME_LABEL.fullmatch(raw.strip()):
                 continue
-            bounds = node.queryComponent().getExtents(self.api.DESKTOP_COORDS)
+            props = attributes(node)
+            kind = message_kind(node.getRoleName(), raw, props)
+            if not raw and kind == "text":
+                continue
+            identity = anonymous_identity(props) if not raw else None
+            try:
+                bounds = node.queryComponent().getExtents(self.api.DESKTOP_COORDS)
+            except NotImplementedError:
+                if raw:
+                    raise
+                continue
             left = bounds.x - area.x
             right = area.x + area.width - bounds.x - bounds.width
             direction = "unknown"
@@ -127,15 +286,114 @@ class Desktop:
                     direction = "incoming"
                 elif right < area.width * 0.18 and left - right > area.width * 0.14:
                     direction = "outgoing"
-            kind = ATTACHMENTS.get(raw.strip(), "text")
             text = raw if kind == "text" else ""
-            rows.append({"fingerprint": digest([direction, kind, raw]), "direction": direction, "kind": kind, "text": text})
+            fingerprint = digest([direction, kind, raw] + ([identity] if identity is not None else []))
+            row = {"fingerprint": fingerprint, "direction": direction, "kind": kind, "text": text}
+            rows.append((row, node, bounds, area, props, bool(raw or identity)) if include_nodes else row)
             bytes_used += size + 256
             if len(rows) >= 80 or bytes_used > 78_000:
                 break
         if not self.locate(title)[3]:
             raise Unavailable("PANE_STALE")
         return list(reversed(rows))
+
+    def media(self, alias, title, fingerprint, include_text=False):
+        self.switch(title)
+        rows = self.snapshot(title, include_nodes=True)
+        row, node, bounds, area, props, identifiable = unique(
+            [entry for entry in rows if entry[0]["fingerprint"] == fingerprint], "MEDIA_ROW_UNVERIFIED")
+        kind = row["kind"]
+        if not identifiable or row["direction"] != "incoming" or kind not in ASSET_SUFFIXES:
+            raise Unavailable("MEDIA_ROW_UNVERIFIED")
+        result = self.original(alias, fingerprint, kind, props, include_text)
+        if result is None and self.capture and kind in ("image", "sticker"):
+            result = self.crop(title, node, bounds, area)
+        if not self.locate(title)[3]:
+            raise Unavailable("PANE_STALE")
+        return {"kind": kind, **(result or {"unavailable": "ORIGINAL_NOT_EXPOSED"})}
+
+    def original(self, alias, fingerprint, kind, props, include_text=False):
+        if not self.media_root or not ALIAS.fullmatch(alias) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+            return None
+        alias_folder = self.media_root / alias
+        allowed = ASSET_SUFFIXES[kind]
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            with ExitStack() as resources:
+                root_fd = os.open(self.media_root, flags)
+                resources.callback(os.close, root_fd)
+                if os.fstat(root_fd).st_mode & 0o077:
+                    return None
+                alias_fd = os.open(alias, flags, dir_fd=root_fd)
+                resources.callback(os.close, alias_fd)
+                candidates = {Path(name) for name in os.listdir(alias_fd) if name.startswith(fingerprint + ".")}
+                candidates.update(path.relative_to(alias_folder) for path in client_files(props)
+                                  if path != alias_folder and path.is_relative_to(alias_folder))
+                chosen = None
+                for path in candidates:
+                    suffix = path.suffix.lower()
+                    if allowed is not None and suffix not in allowed:
+                        continue
+                    try:
+                        data = read_media_file(alias_fd, path)
+                    except OSError:
+                        continue
+                    if data is None:
+                        continue
+                    if chosen is not None:
+                        return None
+                    chosen = (data, suffix)
+        except OSError:
+            return None
+        if chosen is None:
+            return None
+        data, suffix = chosen
+        result = {"source": "original", "data": base64.b64encode(data).decode("ascii")}
+        if include_text and kind == "file" and suffix in (".txt", ".md", ".csv"):
+            try:
+                decoder = codecs.getincrementaldecoder("utf-8")()
+                result["note"] = decoder.decode(data[:MAX_TEXT_BYTES], final=len(data) <= MAX_TEXT_BYTES)[:MAX_NOTE_LENGTH]
+            except UnicodeDecodeError:
+                pass
+        if include_text and kind == "voice" and self.asr:
+            note = local_transcript(self.asr, suffix, data)
+            if note:
+                result["note"] = note
+        return result
+
+    def crop(self, title, node, bounds, area):
+        from PIL import ImageGrab
+        x, y, width, height = bounds.x, bounds.y, bounds.width, bounds.height
+        current = self.locate(title)
+        if (not current[3] or not self.active_bubble(node, current[4][0], bounds) or
+                min(x, y) < 0 or not 8 <= width <= 800 or not 8 <= height <= 800 or
+                x < area.x or y < area.y or x + width > area.x + area.width or y + height > area.y + area.height):
+            return None
+        image = ImageGrab.grab(bbox=(x, y, x + width, y + height))
+        current = self.locate(title)
+        if not current[3] or not self.active_bubble(node, current[4][0], bounds):
+            return None
+        buffer = io.BytesIO()
+        image.save(buffer, "PNG")
+        data = buffer.getvalue()
+        if len(data) > 3 * 1024 * 1024:
+            return None
+        return {"source": "screen-crop", "data": base64.b64encode(data).decode("ascii")}
+
+    def active_bubble(self, node, pane, bounds):
+        api = self.api
+        if node.get_parent() != pane or not visible(node, api.STATE_SHOWING):
+            return False
+        current = node.queryComponent().getExtents(api.DESKTOP_COORDS)
+        if (current.x, current.y, current.width, current.height) != (bounds.x, bounds.y, bounds.width, bounds.height):
+            return False
+        for _ in range(24):
+            if not pane:
+                break
+            if pane.getRoleName() in ("frame", "window"):
+                return visible(pane, api.STATE_ACTIVE)
+            pane = pane.get_parent()
+        return False
 
     def send(self, title, text):
         self.switch(title)
@@ -193,19 +451,28 @@ def settings():
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 16_000:
             raise ValueError("Private chat mapping required")
-        chats = json.load(stream)
+        input_config = json.load(stream)
+    profile = input_config if isinstance(input_config, dict) and isinstance(input_config.get("chats"), dict) else {}
+    chats = profile.get("chats", input_config)
     if (not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token) or not isinstance(chats, dict)
             or not 1 <= len(chats) <= 12 or len(set(chats.values())) != len(chats)
             or not all(ALIAS.fullmatch(alias) and isinstance(title, str) and title and
                        title == title.strip() and len(title) <= 100 for alias, title in chats.items())):
         raise ValueError("Invalid helper configuration")
-    return token, chats
+    media_root = os.environ.get("DS_WECHAT_PERSONAL_MEDIA_DIR")
+    root = Path(media_root).resolve(strict=True) if media_root else None
+    if root and (not root.is_dir() or root.stat().st_mode & 0o077):
+        raise ValueError("Private media directory required")
+    asr = os.environ.get("DS_WECHAT_PERSONAL_ASR")
+    if asr and (not Path(asr).is_absolute() or not os.access(asr, os.X_OK)):
+        raise ValueError("Local ASR executable required")
+    return token, chats, profile.get("selectors"), root, os.environ.get("DS_WECHAT_PERSONAL_CAPTURE") == "1", asr
 
 
 def serve():
     import pyatspi
-    token, chats = settings()
-    desktop = Desktop(pyatspi)
+    token, chats, selectors, root, capture, asr = settings()
+    desktop = Desktop(pyatspi, selectors, root, capture, asr)
     allow_writes = os.environ.get("DS_WECHAT_PERSONAL_ALLOW_WRITE") == "1"
 
     class Handler(BaseHTTPRequestHandler):
@@ -238,6 +505,13 @@ def serve():
                 if self.path == "/v1/snapshot" and set(body) == {"chat"}:
                     desktop.switch(title)
                     return self.result(200, chat, ok=True, verified=True, rows=desktop.snapshot(title))
+                fingerprint = body.get("fingerprint")
+                include_text = body.get("includeText", False)
+                if (self.path == "/v1/media" and set(body) <= {"chat", "fingerprint", "includeText"} and
+                        isinstance(fingerprint, str) and re.fullmatch(r"[a-f0-9]{64}", fingerprint) and
+                        isinstance(include_text, bool)):
+                    return self.result(200, chat, ok=True, verified=True,
+                                       asset=desktop.media(chat, title, fingerprint, include_text))
                 if self.path == "/v1/send" and allow_writes and set(body) == {"chat", "text"}:
                     text = body["text"]
                     if isinstance(text, str) and text.strip() and len(text.encode("utf-8")) <= 3500:
