@@ -1,0 +1,42 @@
+{
+  "runtimeDirectory": "data",
+  "personaFile": "core/persona.md",
+  "listen": { "host": "127.0.0.1", "port": 7800 },
+  "model": {
+    "endpoint": "https://api.deepseek.com/chat/completions",
+    "name": "deepseek-v4-flash",
+    "vision": false,
+    "thinking": false
+  },
+  "sessions": { "tokenBudget": 8000, "openingRecent": 6, "maxReplyTokens": 512 },
+  "memory": { "recentLimit": 8, "relatedLimit": 5, "searchLimit": 180 },
+  "automation": {
+    "timezone": "UTC",
+    "quietHours": null,
+    "modelRequestsPerDay": 60,
+    "estimatedTokensPerDay": 150000,
+    "sendsPerDay": 60
+  },
+  "qq": {
+    "enabled": false,
+    "selfId": "",
+    "endpoint": "http://127.0.0.1:5700",
+    "mediaOrigins": [],
+    "conversations": []
+  },
+  "bili": {
+    "enabled": false,
+    "selfId": "",
+    "ownerId": "",
+    "enableComments": false,
+    "allowWrites": false,
+    "allowDynamicPublish": false,
+    "pollSeconds": 90
+  },
+  "wechat": {
+    "enabled": false,
+    "appId": "",
+    "conversations": [],
+    "allowWrites": false
+  }
+}

@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+config.local.json
+persona.local.md
+data/
+backup/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.log
+node_modules/
+.DS_Store

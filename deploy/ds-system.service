@@ -1,0 +1,30 @@
+[Unit]
+Description=DS-system messaging service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ds-system
+Group=ds-system
+WorkingDirectory=/opt/ds-system
+EnvironmentFile=/etc/ds-system/service.env
+ExecStart=/usr/bin/node /opt/ds-system/server.mjs
+StateDirectory=ds-system
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=110s
+MemoryHigh=256M
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
