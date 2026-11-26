@@ -127,13 +127,16 @@ PRAGMA user_version = 3;
 
 const PROMPT_EPISODE = "e.sensitivity = 'normal' AND e.forgotten = 0";
 const DELIVERED = "(d.stage = 'sent' OR (d.stage = 'skipped' AND d.reason_code = 'IMPORTED'))";
-const EPISODE_COLUMNS = `e.*, CASE WHEN ${DELIVERED} AND r.sensitivity = 'normal'
+// Read via BLOB for Node 24 releases whose SQLite TEXT conversion stops at U+0000.
+const RAW_TEXT = 'CAST(e.text AS BLOB) AS original_bytes';
+const EPISODE_COLUMNS = `e.*, ${RAW_TEXT}, CASE WHEN ${DELIVERED} AND r.sensitivity = 'normal'
                                      THEN r.reply_json END AS visible_reply,
                            COALESCE(u.recall_count, 0) AS recall_count`;
 const EPISODE_JOINS = `JOIN deliveries d ON d.episode_id = e.id
                        LEFT JOIN replies r ON r.episode_id = e.id
                        LEFT JOIN episode_usage u ON u.episode_id = e.id`;
 const STAGES = ['queued', 'planning', 'ready', 'sending', 'sent', 'failed', 'ambiguous', 'skipped'];
+const originalText = row => Buffer.from(row.original_bytes).toString('utf8');
 
 function parseEvent(row) {
   const { sensitivity: _sensitivity, forgotten: _forgotten, ...metadata } = JSON.parse(row.metadata_json);
@@ -144,7 +147,7 @@ function parseEvent(row) {
     conversationId: row.conversation_id,
     actorId: row.actor_id,
     occurredAt: row.occurred_at,
-    text: row.text,
+    text: originalText(row),
     media: JSON.parse(row.media_json),
     ...(row.sensitivity === 'sensitive' ? { sensitivity: 'sensitive' } : {}),
     ...(row.forgotten ? { forgotten: true } : {}),
@@ -263,7 +266,7 @@ export class Store {
     const markEvent = this.db.prepare("UPDATE episodes SET sensitivity = 'sensitive' WHERE id = ?");
     const markReply = this.db.prepare("UPDATE replies SET sensitivity = 'sensitive' WHERE episode_id = ?");
     const chunks = this.db.prepare(`
-      SELECT e.id, e.text, e.metadata_json, r.reply_json FROM episodes e
+      SELECT e.id, ${RAW_TEXT}, e.metadata_json, r.reply_json FROM episodes e
       LEFT JOIN replies r ON r.episode_id = e.id WHERE e.id > ? ORDER BY e.id LIMIT 32
     `);
     let last = 0;
@@ -272,7 +275,7 @@ export class Store {
       if (!rows.length) break;
       for (const row of rows) {
         const tag = JSON.parse(row.metadata_json).sensitivity;
-        const secretText = classifySensitivity(row.text, tag === 'sensitive' ? tag : undefined) === 'sensitive';
+        const secretText = classifySensitivity(originalText(row), tag === 'sensitive' ? tag : undefined) === 'sensitive';
         const reply = row.reply_json && JSON.parse(row.reply_json);
         const secretReply = reply && classifySensitivity(reply.text, reply.sensitivity === 'sensitive' ? reply.sensitivity : undefined) === 'sensitive';
         if (secretText) markEvent.run(row.id);
@@ -306,9 +309,10 @@ export class Store {
     return this.transaction(() => {
       const inserted = this.db.prepare(`
         INSERT INTO episodes (platform, external_id, conversation_id, actor_id, occurred_at, recorded_at, text, media_json, metadata_json, sensitivity)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (platform, conversation_id, external_id) DO NOTHING
+        VALUES (?, ?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?) ON CONFLICT (platform, conversation_id, external_id) DO NOTHING
         RETURNING id
-      `).get(platform, id, conversationId, actorId, new Date(occurredAt).toISOString(), this.nowIso(), text, mediaJson, metadataJson, eventSensitivity);
+      `).get(platform, id, conversationId, actorId, new Date(occurredAt).toISOString(), this.nowIso(),
+        Buffer.from(text, 'utf8'), mediaJson, metadataJson, eventSensitivity);
       if (!inserted) {
         const previous = this.db.prepare('SELECT id FROM episodes WHERE platform = ? AND conversation_id = ? AND external_id = ?')
           .get(platform, conversationId, id);
@@ -336,7 +340,7 @@ export class Store {
 
   reindexEpisode(episodeId) {
     const row = this.db.prepare(`
-      SELECT e.platform, e.conversation_id, e.text, CASE WHEN ${DELIVERED} AND r.sensitivity = 'normal'
+      SELECT e.platform, e.conversation_id, ${RAW_TEXT}, CASE WHEN ${DELIVERED} AND r.sensitivity = 'normal'
              THEN r.reply_json END AS visible_reply, ${PROMPT_EPISODE} AS eligible
       FROM episodes e JOIN deliveries d ON d.episode_id = e.id
       LEFT JOIN replies r ON r.episode_id = e.id WHERE e.id = ?
@@ -345,7 +349,8 @@ export class Store {
     this.db.prepare('DELETE FROM episode_vectors WHERE episode_id = ?').run(episodeId);
     if (row?.eligible) {
       const replyText = row.visible_reply ? JSON.parse(row.visible_reply).text : '';
-      this.indexEpisode(episodeId, row.platform, row.conversation_id, replyText ? row.text + '\n' + replyText : row.text);
+      const text = originalText(row);
+      this.indexEpisode(episodeId, row.platform, row.conversation_id, replyText ? text + '\n' + replyText : text);
     }
   }
 
@@ -377,7 +382,7 @@ export class Store {
           SELECT 1 FROM episodes WHERE id=deliveries.episode_id AND occurred_at < ?
         )`).run(new Date(this.now() - 24 * 60 * 60_000).toISOString());
       const next = this.db.prepare(`
-        SELECT e.*, d.stage, d.attempts, d.send_attempts, r.reply_json, r.sensitivity AS reply_sensitivity
+        SELECT e.*, ${RAW_TEXT}, d.stage, d.attempts, d.send_attempts, r.reply_json, r.sensitivity AS reply_sensitivity
         FROM deliveries d
         JOIN episodes e ON e.id = d.episode_id
         LEFT JOIN replies r ON r.episode_id = e.id
@@ -552,7 +557,7 @@ export class Store {
 
   sentDelivery(episodeId) {
     const row = this.db.prepare(`
-      SELECT e.*, d.receipt FROM episodes e JOIN deliveries d ON d.episode_id = e.id
+      SELECT e.*, ${RAW_TEXT}, d.receipt FROM episodes e JOIN deliveries d ON d.episode_id = e.id
       WHERE e.id = ? AND d.stage = 'sent' AND length(d.receipt) > 0
     `).get(episodeId);
     return row ? { event: parseEvent(row), receipt: row.receipt } : null;
@@ -611,10 +616,10 @@ export class Store {
     }
     return this.transaction(() => {
       const eventPart = part === 'event';
-      const row = eventPart ? this.db.prepare('SELECT text FROM episodes WHERE id = ?').get(episodeId)
+      const row = eventPart ? this.db.prepare(`SELECT ${RAW_TEXT} FROM episodes e WHERE e.id = ?`).get(episodeId)
         : this.db.prepare('SELECT reply_json FROM replies WHERE episode_id = ?').get(episodeId);
       if (!row) return false;
-      const text = eventPart ? row.text : JSON.parse(row.reply_json).text;
+      const text = eventPart ? originalText(row) : JSON.parse(row.reply_json).text;
       const classified = classifySensitivity(text, sensitivity);
       if (eventPart) this.db.prepare('UPDATE episodes SET sensitivity = ? WHERE id = ?').run(classified, episodeId);
       else this.db.prepare('UPDATE replies SET sensitivity = ? WHERE episode_id = ?').run(classified, episodeId);
@@ -691,7 +696,7 @@ export class Store {
       .sort((left, right) => right.occurred_at.localeCompare(left.occurred_at) || right.id - left.id)
       .slice(0, limit);
     const load = this.db.prepare(`
-      SELECT e.id, e.platform, e.occurred_at, e.text, CASE WHEN ${DELIVERED} AND r.sensitivity = 'normal'
+      SELECT e.id, e.platform, e.occurred_at, ${RAW_TEXT}, CASE WHEN ${DELIVERED} AND r.sensitivity = 'normal'
         THEN r.reply_json END AS visible_reply
       FROM episodes e JOIN deliveries d ON d.episode_id = e.id
       LEFT JOIN replies r ON r.episode_id = e.id WHERE e.id = ? AND ${PROMPT_EPISODE}
@@ -699,7 +704,7 @@ export class Store {
     return selected.flatMap(({ id }) => {
       const row = load.get(id);
       return row ? [{ episodeId: row.id, platform: row.platform, occurredAt: row.occurred_at,
-        text: row.text, reply: row.visible_reply ? JSON.parse(row.visible_reply).text : null }] : [];
+        text: originalText(row), reply: row.visible_reply ? JSON.parse(row.visible_reply).text : null }] : [];
     });
   }
 

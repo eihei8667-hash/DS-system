@@ -43,6 +43,8 @@ test('event deduplication preserves exact original input and persists across res
   try {
     assert.deepEqual(store.ingest(input), { ...original, accepted: false });
     assert.deepEqual(store.claim().event, input);
+    const scope = { platform: input.platform, conversationId: input.conversationId };
+    assert.equal(store.operatorRecall({ scopes: [scope] })[0].text, input.text);
     assert.equal(store.status().planning, 1);
     assert.equal(store.status().queued, 2);
     assert.doesNotMatch(JSON.stringify(store.exportEpisodes()), /room-example|actor-example|event-example|原文/u);
