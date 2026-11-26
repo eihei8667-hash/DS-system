@@ -39,9 +39,10 @@ async function createBackup(paths, destination) {
     } finally {
       database.close();
     }
-    const verification = new DatabaseSync(join(target, name), { readOnly: true });
+    const verification = new DatabaseSync(join(target, name));
     try {
-      if (verification.prepare('PRAGMA quick_check').get().quick_check !== 'ok') {
+      const mode = verification.prepare('PRAGMA journal_mode=DELETE').get().journal_mode;
+      if (mode !== 'delete' || verification.prepare('PRAGMA quick_check').get().quick_check !== 'ok') {
         throw operationError('BACKUP_INTEGRITY_CHECK');
       }
     } finally {

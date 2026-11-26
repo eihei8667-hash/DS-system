@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { Automation, acquireWorker } from '../core/automation.mjs';
 import { loadConfig } from '../core/config.mjs';
 import { start } from '../server.mjs';
@@ -100,6 +103,33 @@ test('daily budgets persist across restarts and independently cover sends', asyn
   } finally {
     quota?.close();
     unlock?.();
+    await rm(directory, { force: true, recursive: true });
+  }
+});
+
+test('offline database backup is self-contained and marked complete after verification', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'ds-backup-'));
+  try {
+    const config = join(directory, 'config.json');
+    await writeFile(config, JSON.stringify({ runtimeDirectory: 'runtime' }));
+    const script = fileURLToPath(new URL('../tools/admin.mjs', import.meta.url));
+    const admin = (...args) => spawnSync(process.execPath, [script, ...args], {
+      env: { ...process.env, DS_CONFIG: config }, encoding: 'utf8'
+    });
+    const seeded = admin('status');
+    assert.equal(seeded.status, 0, seeded.stderr);
+    const destination = join(directory, 'snapshot');
+    const snapshot = admin('backup', destination);
+    assert.equal(snapshot.status, 0, snapshot.stderr);
+    assert.deepEqual((await readdir(destination)).sort(), ['COMPLETE', 'brain.sqlite']);
+    const recovered = new DatabaseSync(join(destination, 'brain.sqlite'), { readOnly: true });
+    try {
+      assert.equal(recovered.prepare('PRAGMA quick_check').get().quick_check, 'ok');
+      assert.equal(recovered.prepare('SELECT COUNT(*) AS count FROM episodes').get().count, 0);
+    } finally {
+      recovered.close();
+    }
+  } finally {
     await rm(directory, { force: true, recursive: true });
   }
 });
