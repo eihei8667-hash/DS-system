@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, sign } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -171,7 +171,8 @@ test('panel requires authentication and CSRF, then applies a persisted pause', a
   try {
     const config = loadConfig({ env: { DS_PANEL_TOKEN: 'fixture-panel-local-password-value' } });
     config.runtimeDirectory = directory;
-    const scheduler = new TaskScheduler(join(directory, 'tasks.sqlite'));
+    const taskFile = join(directory, 'tasks.sqlite');
+    const scheduler = new TaskScheduler(taskFile);
     try {
       scheduler.register('bili.share-delivery', { write: true, run() {
         throw operationError('BILI_SHARE_DELIVERY_FAILED', 'ambiguous');
@@ -179,6 +180,7 @@ test('panel requires authentication and CSRF, then applies a persisted pause', a
         payload: { group: 'group:123456' } });
       await scheduler.tick();
     } finally { scheduler.close(); }
+    if (process.platform !== 'win32') await chmod(taskFile, 0o600);
     panel = await startPanel(config, { port: 0 });
     const origin = 'http://127.0.0.1:' + panel.server.address().port;
     const auth = 'Basic ' + Buffer.from('operator:' + config.secrets.panelToken).toString('base64');
