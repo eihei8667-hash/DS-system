@@ -1,6 +1,6 @@
 # 总体架构
 
-DS-system 用一个 Node.js 进程运行同一套人格、记忆、会话策略和额度。QQ、B站、微信公众号各自处理授权和传输，回复的目的地由入站事件确定。平台之间共享人格和经管理员明确授权的全局事实。普通对话原文只在所属平台的同一会话里检索。
+DS-system 用一个 Node.js 进程运行同一套人格、记忆、会话策略和额度。QQ、B 站、微信公众号和个人微信各自处理授权和传输，回复的目的地由入站事件确定。平台之间共享人格及经管理员明确授权的事实。普通对话原文只在所属平台的同一会话里检索。Windows 控制台通过 SSH 访问独立的管理进程。
 
 ```mermaid
 flowchart TD
@@ -37,7 +37,9 @@ flowchart TD
 
 ## SQLite 结构
 
-运行目录默认包含 `brain.sqlite`、`usage.sqlite`、`worker.sqlite` 和 `media/`。`brain.sqlite` 启用外键、WAL 与完整同步。首版 schema 使用 `PRAGMA user_version = 1`。
+运行目录包含 `brain.sqlite`、`usage.sqlite`、`worker.sqlite`、`tasks.sqlite`、`media.sqlite` 和 `media/`。B 站历史和活动另存 `bili-discovery.sqlite`。`brain.sqlite` 启用外键、WAL 与完整同步，自动从已发布的 v1 迁到 v4。v2 负责账号映射、敏感标签和可恢复隐藏，v3 保存个人微信游标，v4 增加派生记忆来源及公开评论审核。升级前应做停机备份。
+
+`actors` 按平台和账号关联内部人物。关联本身不赋予任何对话内容的读取权限。跨平台事实还需在 `identity_fact_scopes` 指定确切会话，并在读取时验证当前账号仍关联该人物。敏感与隐藏状态在查询、索引、封窗派生和发送各阶段执行。 [窗口轮转](socket-model.md)
 
 | 表 | 主要字段和索引 |
 | --- | --- |

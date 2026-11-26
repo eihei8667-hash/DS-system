@@ -38,14 +38,15 @@ function observations(event) {
 
 function textAndTime(episode) {
   const data = { at: episode.event.occurredAt, text: episode.event.text };
-  if (episode.reply?.text) data.reply = episode.reply.text;
+  if (episode.event.direction === 'outgoing') data.speaker = 'assistant';
+  if (episode.reply?.text && promptable(episode.reply)) data.reply = episode.reply.text;
   const attachmentTypes = observations(episode.event);
   if (attachmentTypes) data.attachmentTypes = attachmentTypes;
   return data;
 }
 
 function optionalContext(event, recall, existing, limit, available) {
-  const notes = { recent: [], related: [], facts: [] };
+  const notes = { recent: [], related: [], facts: [], pending: [] };
   const current = observations(event);
   if (current) notes.currentMessage = current;
   const selectedRelated = [];
@@ -68,28 +69,37 @@ function optionalContext(event, recall, existing, limit, available) {
   }
 
   if (current && estimateTokens(serialize().content) > available) delete notes.currentMessage;
-  const recent = limit === 0 ? [] : recall.recent.filter(episode => !existing.has(episode.episodeId)).slice(-limit).reverse();
+  const recent = limit === 0 ? [] : recall.recent.filter(episode => promptable(episode.event) &&
+    !existing.has(episode.episodeId)).slice(-limit).reverse();
   for (const episode of recent) include(notes.recent, textAndTime(episode));
   notes.recent.reverse();
+  if (recall.quoted && promptable(recall.quoted.event)) include(notes.related, { quoted: textAndTime(recall.quoted) });
   for (const episode of recall.related) {
-    if (existing.has(episode.episodeId)) continue;
+    if (existing.has(episode.episodeId) || !promptable(episode.event)) continue;
     if (include(notes.related, textAndTime(episode))) selectedRelated.push(episode);
   }
-  for (const { key, value } of recall.facts) include(notes.facts, { key, value });
+  for (const { key, value, sensitivity } of recall.facts) {
+    if (classifySensitivity(key + ' ' + value, sensitivity) === 'normal') include(notes.facts, { key, value });
+  }
+  for (const row of recall.topics ?? []) include(notes.related, row);
+  for (const row of recall.pending ?? []) include(notes.pending, row);
   return { context: serialize(), selectedRelated };
 }
 
 function conversationHistory(episodes) {
   const messages = [];
   for (const episode of episodes) {
+    if (!promptable(episode.event)) continue;
     messages.push({ role: 'user', content: episode.event.text.trim() ? episode.event.text : EMPTY_INPUT });
-    messages.push({ role: 'assistant', content: episode.reply.text.trim() ? episode.reply.text : EMPTY_REPLY });
+    if (episode.reply && promptable(episode.reply)) {
+      messages.push({ role: 'assistant', content: episode.reply.text.trim() ? episode.reply.text : EMPTY_REPLY });
+    }
   }
   return messages;
 }
 
 export class Sessions {
-  constructor(store, { tokenBudget = 16_000, openingRecent = 4, maxReplyTokens = 700 } = {}) {
+  constructor(store, { tokenBudget = 8_000, openingRecent = 6, maxReplyTokens = 512, semanticThreshold = 0.82 } = {}) {
     if (!Number.isSafeInteger(tokenBudget) || tokenBudget < 1 || !Number.isSafeInteger(maxReplyTokens)
         || maxReplyTokens < 1 || maxReplyTokens >= tokenBudget
         || !Number.isSafeInteger(openingRecent) || openingRecent < 0) {
@@ -99,11 +109,29 @@ export class Sessions {
     this.tokenBudget = tokenBudget;
     this.openingRecent = openingRecent;
     this.maxReplyTokens = maxReplyTokens;
+    this.semanticThreshold = semanticThreshold;
   }
 
-  plan(event, { episodeId, systemPrompt, visionReserve = 0, recall = { recent: [], related: [], facts: [] } } = {}) {
+  rotationInput(event, { systemPrompt, visionReserve = 0 }) {
+    const current = { role: 'user', content: event.text.trim() ? event.text : EMPTY_INPUT };
+    const system = { role: 'system', content: systemPrompt };
+    const previousId = this.store.activeSession(event);
+    if (previousId === null) return [];
+    const turns = this.store.sessionTurns(event, previousId);
+    const minimum = messageTokens([system, current]) + this.maxReplyTokens + visionReserve;
+    if (minimum > this.tokenBudget ||
+        messageTokens([system, ...conversationHistory(turns), current]) + this.maxReplyTokens + visionReserve <= this.tokenBudget) return [];
+    return turns.map(turn => ({ source: turn.episodeId, ...textAndTime(turn) }));
+  }
+
+  plan(event, { episodeId, systemPrompt, visionReserve = 0, derived = [], recall = { recent: [], related: [], facts: [] } } = {}) {
     if (typeof systemPrompt !== 'string' || !Number.isSafeInteger(episodeId)
         || !Number.isSafeInteger(visionReserve) || visionReserve < 0) throw new TypeError('Invalid session request');
+    if (!this.store.promptEligible(episodeId) || !promptable(event)) {
+      const error = new Error('Input is excluded from model prompts');
+      error.code = 'INPUT_EXCLUDED';
+      throw error;
+    }
     const system = { role: 'system', content: systemPrompt };
     const current = { role: 'user', content: event.text.trim() ? event.text : EMPTY_INPUT };
     const reserve = this.maxReplyTokens + visionReserve;
@@ -122,11 +150,15 @@ export class Sessions {
       turns = [];
       history = [];
     }
-    const sessionId = rotated || previousId === null ? this.store.openSession(event, previousId) : previousId;
+    const sessionId = rotated || previousId === null
+      ? this.store.openSession(event, previousId, derived, this.semanticThreshold) : previousId;
     const activeIds = new Set(turns.map(episode => episode.episodeId));
     const available = this.tokenBudget - reserve - messageTokens([system, ...history, current]);
-    const { context, selectedRelated } = optionalContext(event, recall, activeIds, this.openingRecent, available);
+    const { context, selectedRelated } = optionalContext(event, { ...recall, ...this.store.derivedFor(event) },
+      activeIds, this.openingRecent, available);
     const messages = context ? [system, context, ...history, current] : [system, ...history, current];
     return { sessionId, messages, rotated, estimatedTokens: messageTokens(messages) + visionReserve, selectedRelated };
   }
 }
+import { classifySensitivity, promptable } from './sensitivity.mjs';
+

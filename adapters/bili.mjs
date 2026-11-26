@@ -6,6 +6,8 @@ const IM = 'https://api.vc.bilibili.com';
 const SITE = 'https://www.bilibili.com';
 const DYNAMIC = 'https://t.bilibili.com';
 const COMMENT_TYPES = new Set([1, 11, 17]);
+const BV = /^BV[A-Za-z0-9]{10}$/;
+const API_TIMEOUT = 8_000;
 const REJECTED_HTTP = new Set([400, 401, 403, 404, 405, 412, 413, 415, 422, 429]);
 const REJECTED_CODE = new Set([-101, -111, -400, -401, -403, -404, -412, -509, -799]);
 const RESPONSE_LIMIT_BYTES = 2 * 1024 * 1024;
@@ -18,6 +20,38 @@ function exactId(value) {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value);
   if (typeof value === 'string' && /^[1-9]\d{0,21}$/.test(value)) return value;
   return '';
+}
+
+function checkedId(value) {
+  const id = exactId(value);
+  if (!id) throw biliError('BILI_INVALID_ID', 'rejected');
+  return id;
+}
+
+function checkedBvid(value) {
+  if (typeof value !== 'string' || !BV.test(value)) throw biliError('BILI_INVALID_BVID', 'rejected');
+  return value;
+}
+
+function boundedInteger(value, min, max) {
+  if (!Number.isInteger(value) || value < min || value > max) throw biliError('BILI_INVALID_LIMIT', 'rejected');
+  return value;
+}
+
+function listItems(value) {
+  if (value === null || value === undefined) return [];
+  if (!Array.isArray(value)) throw biliError('BILI_CATALOG_RESPONSE_CHANGED', 'retryable');
+  return value;
+}
+
+function metric(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function publicUrl(path, query = {}) {
+  const url = new URL(path, WEB);
+  url.search = new URLSearchParams(query).toString();
+  return url.href;
 }
 
 function cookieParts(raw) {
@@ -127,9 +161,12 @@ export class BiliAdapter {
   #csrf;
   #protectedIds;
   #confirmedCommentTexts = new Map();
+  #catalogAccount;
+  #catalogPending;
 
   constructor({ cookie, selfId, ownerId, enableComments = false, allowWrites = false, allowDynamicPublish = false,
-    protectedIds = [], maxInboundAgeMs = 10 * 60_000, fetchImpl = fetch, now = Date.now, timeoutMs = 8_000 } = {}) {
+    allowFavorites = false, favoriteFolderId = '', protectedIds = [], maxInboundAgeMs = 10 * 60_000,
+    fetchImpl = fetch, now = Date.now, timeoutMs = API_TIMEOUT } = {}) {
     const auth = cookieParts(cookie);
     this.#cookie = auth.cookie;
     this.#csrf = auth.csrf;
@@ -146,6 +183,11 @@ export class BiliAdapter {
     this.enableComments = enableComments === true;
     this.allowWrites = allowWrites === true;
     this.allowDynamicPublish = allowDynamicPublish === true;
+    this.allowFavorites = allowFavorites === true;
+    this.favoriteFolderId = exactId(favoriteFolderId);
+    if (this.allowFavorites && (!this.allowWrites || !this.favoriteFolderId)) {
+      throw biliError('BILI_FAVORITE_CONFIGURATION', 'rejected');
+    }
     this.maxInboundAgeMs = maxInboundAgeMs;
     this.fetchImpl = fetchImpl;
     this.now = now;
@@ -196,6 +238,150 @@ export class BiliAdapter {
       throw biliError('BILI_ACCOUNT_MISMATCH', 'rejected');
     }
     return account;
+  }
+
+  async #catalogIdentity(signal) {
+    if (this.#catalogAccount?.until > this.now()) return this.#catalogAccount.value;
+    if (!this.#catalogPending) {
+      this.#catalogPending = this.#account(signal).then(value => {
+        this.#catalogAccount = { value, until: this.now() + 60_000 };
+        return value;
+      }).finally(() => { this.#catalogPending = undefined; });
+    }
+    return this.#catalogPending;
+  }
+
+  #publicText(value, max) {
+    if (typeof value !== 'string') return '';
+    let result = value.slice(0, max * 2).replace(/<[^>]{1,120}>/g, '')
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+      .replace(/\b(?:SESSDATA|bili_jct|access[_ -]?token|api[_ -]?key)\s*[:=]\s*\S+/gi, '[已隐藏]');
+    for (const id of this.#protectedIds) result = result.replaceAll(id, '[已隐藏]');
+    return result.slice(0, max);
+  }
+
+  async video(bvid, { signal } = {}) {
+    bvid = checkedBvid(bvid);
+    await this.#catalogIdentity(signal);
+    const data = await this.#call(publicUrl('/x/web-interface/view', { bvid }), { signal });
+    const aid = exactId(data?.aid_str ?? data?.aid);
+    if (data?.bvid !== bvid || !aid || typeof data.title !== 'string') {
+      throw biliError('BILI_VIDEO_RESPONSE_CHANGED', 'retryable');
+    }
+    return {
+      bvid, aid,
+      title: this.#publicText(data.title, 200),
+      description: this.#publicText(data.desc, 1000),
+      durationSeconds: metric(data.duration),
+      category: this.#publicText(data.tname, 100),
+      stats: { views: metric(data.stat?.view), likes: metric(data.stat?.like), comments: metric(data.stat?.reply) },
+      href: `${SITE}/video/${bvid}/`
+    };
+  }
+
+  async comments(aid, { page = 1, limit = 10, rootId, signal } = {}) {
+    aid = checkedId(aid);
+    boundedInteger(page, 1, 5);
+    boundedInteger(limit, 1, 20);
+    const query = { type: 1, oid: aid, pn: page, ps: limit, sort: 2 };
+    if (rootId !== undefined) query.root = checkedId(rootId);
+    await this.#catalogIdentity(signal);
+    const path = query.root ? '/x/v2/reply/reply' : '/x/v2/reply';
+    const data = await this.#call(publicUrl(path, query), { signal });
+    if (!data || (data.replies === undefined && data.page === undefined)) {
+      throw biliError('BILI_COMMENTS_RESPONSE_CHANGED', 'retryable');
+    }
+    const project = (item, children = false) => {
+      const id = exactId(item?.rpid_str ?? item?.rpid);
+      if (!id) return null;
+      return {
+        id, text: this.#publicText(item.content?.message, 600), likes: metric(item.like),
+        replyCount: metric(item.rcount),
+        ...(children ? { replies: listItems(item.replies).slice(0, 3).map(reply => project(reply)).filter(Boolean) } : {})
+      };
+    };
+    const root = project(data.root);
+    if (root && rootId !== undefined && root.id !== query.root) throw biliError('BILI_COMMENT_ROOT_MISMATCH', 'rejected');
+    return {
+      aid, page, root: root ?? null,
+      items: listItems(data.replies).slice(0, limit).map(item => project(item, !query.root)).filter(Boolean)
+    };
+  }
+
+  async space(mid, { signal } = {}) {
+    mid = checkedId(mid);
+    const nav = await this.#catalogIdentity(signal);
+    const { params } = wbiQuery({ mid }, nav, this.now());
+    const data = await this.#call(`${WEB}/x/space/wbi/acc/info?${params}`, { signal });
+    if (exactId(data?.mid_str ?? data?.mid) !== mid) throw biliError('BILI_SPACE_RESPONSE_CHANGED', 'retryable');
+    const privacy = data.space_settings ?? {};
+    return {
+      summary: this.#publicText(data.sign, 500), level: metric(data.level),
+      videoSectionVisible: typeof privacy.show_videos === 'boolean' ? privacy.show_videos : null
+    };
+  }
+
+  async search(keyword, { page = 1, limit = 10, signal } = {}) {
+    if (typeof keyword !== 'string' || !keyword.trim() || [...keyword].length > 70 ||
+        /[\u0000-\u001f\u007f]/.test(keyword)) throw biliError('BILI_INVALID_KEYWORD', 'rejected');
+    this.#guardText(keyword);
+    boundedInteger(page, 1, 5);
+    boundedInteger(limit, 1, 20);
+    const nav = await this.#catalogIdentity(signal);
+    const { params } = wbiQuery({ search_type: 'video', keyword, page }, nav, this.now());
+    const data = await this.#call(`${WEB}/x/web-interface/wbi/search/type?${params}`, { signal });
+    if (!data || (!Object.hasOwn(data, 'result') && !Object.hasOwn(data, 'numResults'))) {
+      throw biliError('BILI_SEARCH_RESPONSE_CHANGED', 'retryable');
+    }
+    return listItems(data.result).filter(item => typeof item?.bvid === 'string' && BV.test(item.bvid)).slice(0, limit)
+      .map(item => ({ bvid: item.bvid, title: this.#publicText(item.title, 200),
+        description: this.#publicText(item.description, 350), href: `${SITE}/video/${item.bvid}/` }));
+  }
+
+  async dynamics(mid, { limit = 10, signal } = {}) {
+    mid = checkedId(mid);
+    boundedInteger(limit, 1, 20);
+    await this.#catalogIdentity(signal);
+    const data = await this.#call(publicUrl('/x/polymer/web-dynamic/v1/feed/space', { host_mid: mid }),
+      { referer: 'https://space.bilibili.com/', signal });
+    if (!data || !Object.hasOwn(data, 'items')) throw biliError('BILI_DYNAMIC_RESPONSE_CHANGED', 'retryable');
+    return listItems(data.items).slice(0, limit).flatMap(item => {
+      const id = exactId(item?.id_str ?? item?.id);
+      if (!id) return [];
+      const dynamic = item.modules?.module_dynamic;
+      const archive = dynamic?.major?.archive;
+      const bvid = typeof archive?.bvid === 'string' && BV.test(archive.bvid) ? archive.bvid : null;
+      return [{
+        id, href: `${DYNAMIC}/${id}`, bvid,
+        title: this.#publicText(archive?.title, 200),
+        text: this.#publicText(dynamic?.desc?.text ?? dynamic?.major?.opus?.summary?.text, 700)
+      }];
+    });
+  }
+
+  async favorite(bvid, { signal, beforeWrite = () => {} } = {}) {
+    if (!this.allowFavorites || !this.allowWrites || !this.favoriteFolderId) {
+      throw biliError('BILI_FAVORITES_DISABLED', 'rejected');
+    }
+    await this.#account(signal);
+    const video = await this.video(bvid, { signal });
+    const { favoriteFolderId } = this;
+    const folder = await this.#call(publicUrl('/x/v3/fav/folder/info', { media_id: favoriteFolderId }), { signal });
+    if (exactId(folder?.id) !== favoriteFolderId || exactId(folder?.mid ?? folder?.upper?.mid) !== this.selfId ||
+        !Number.isSafeInteger(folder?.attr) || folder.attr < 0 || (folder.attr & 1) !== 1) {
+      throw biliError('BILI_FAVORITE_PRIVATE_FOLDER_REQUIRED', 'rejected');
+    }
+    const state = await this.#call(publicUrl('/x/v3/fav/folder/created/list-all', {
+      up_mid: this.selfId, type: 2, rid: video.aid
+    }), { signal });
+    const target = listItems(state?.list).find(item => exactId(item?.id) === favoriteFolderId);
+    if (!target || ![0, 1].includes(target.fav_state)) throw biliError('BILI_FAVORITE_STATE_UNVERIFIED', 'rejected');
+    if (target.fav_state === 1) return { state: 'present' };
+    await beforeWrite();
+    await this.#call(`${WEB}/x/v3/fav/resource/deal`, { signal, form: {
+      rid: video.aid, type: 2, add_media_ids: favoriteFolderId, del_media_ids: '', csrf: this.#csrf
+    } });
+    return { state: 'added' };
   }
 
   #freshDate(seconds, now) {

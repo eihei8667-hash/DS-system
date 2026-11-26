@@ -1,6 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { operationError } from './errors.mjs';
 
+export const quotaRanges = {
+  modelRequestsPerDay: [1, 10_000],
+  estimatedTokensPerDay: [1, 100_000_000],
+  sendsPerDay: [1, 10_000],
+  taskRunsPerDay: [1, 10_000]
+};
+export const platforms = ['qq', 'qq-official', 'bili', 'wechat', 'wechat-personal'];
+
 export function acquireWorker(path) {
   const db = new DatabaseSync(path);
   try {
@@ -33,6 +41,8 @@ export class Automation {
       CREATE TABLE IF NOT EXISTS daily_use (
         day TEXT PRIMARY KEY, requests INTEGER NOT NULL, tokens INTEGER NOT NULL, sends INTEGER NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS platform_pauses (platform TEXT PRIMARY KEY) STRICT;
+      CREATE TABLE IF NOT EXISTS quota_overrides (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;
     `);
   }
 
@@ -46,11 +56,50 @@ export class Automation {
     return quiet ? 60_000 : 0;
   }
 
+  isPaused(platform) {
+    return Boolean(this.db.prepare('SELECT 1 FROM platform_pauses WHERE platform=?').get(platform));
+  }
+
+  setPaused(platform, paused) {
+    if (!platforms.includes(platform) || typeof paused !== 'boolean') {
+      throw operationError('PAUSE_INVALID');
+    }
+    if (paused) this.db.prepare('INSERT OR IGNORE INTO platform_pauses VALUES (?)').run(platform);
+    else this.db.prepare('DELETE FROM platform_pauses WHERE platform=?').run(platform);
+    return { platform, paused };
+  }
+
+  pauses() {
+    return Object.fromEntries(platforms.map(platform => [platform, this.isPaused(platform)]));
+  }
+
+  usage() {
+    return this.db.prepare('SELECT requests, tokens, sends FROM daily_use WHERE day=?')
+      .get(this.dayFormat.format(this.now())) ?? { requests: 0, tokens: 0, sends: 0 };
+  }
+
+  quotas() {
+    const values = Object.fromEntries(Object.keys(quotaRanges).map(key => [key, this.options[key] ?? null]));
+    for (const { key, value } of this.db.prepare('SELECT key, value FROM quota_overrides').all()) values[key] = value;
+    return values;
+  }
+
+  setQuota(key, value) {
+    if (!Object.hasOwn(quotaRanges, key)) throw operationError('QUOTA_INVALID');
+    if (value === null) this.db.prepare('DELETE FROM quota_overrides WHERE key=?').run(key);
+    else {
+      const [min, max] = quotaRanges[key];
+      if (!Number.isInteger(value) || value < min || value > max) throw operationError('QUOTA_INVALID');
+      this.db.prepare('INSERT INTO quota_overrides VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value);
+    }
+    return this.quotas();
+  }
+
   reserve({ requests = 0, tokens = 0, sends = 0 }) {
     const day = this.dayFormat.format(this.now());
-    const caps = this.options;
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const caps = this.quotas();
       const prior = this.db.prepare('SELECT requests, tokens, sends FROM daily_use WHERE day=?').get(day);
       const next = {
         requests: (prior?.requests ?? 0) + requests,

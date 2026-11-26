@@ -1,7 +1,8 @@
-import { constants } from 'node:fs';
+import { constants, lstatSync, mkdirSync } from 'node:fs';
 import { link, lstat, mkdir, open, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { MediaRetention } from '../core/media-retention.mjs';
 
 const PNG_HEADER = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const LOOPBACK = new Set(['127.0.0.1', '[::1]']);
@@ -71,13 +72,57 @@ function digest(bytes) {
 }
 
 export class MediaStore {
-  constructor(directory, { maxBytes = 6 * 1024 * 1024 } = {}) {
+  #writes = new Map();
+  #reads = new Map();
+  #ready = false;
+
+  constructor(directory, { maxBytes = 6 * 1024 * 1024, retention } = {}) {
     if (typeof directory !== 'string' || !directory || !Number.isSafeInteger(maxBytes) ||
         maxBytes < 1 || maxBytes > MAX_IMAGE_BYTES) {
       throw adapterError('media.invalid-config');
     }
     this.directory = resolve(directory);
     this.maxBytes = maxBytes;
+    this.retention = retention && new MediaRetention(this.directory, { ...retention, maxBytes });
+  }
+
+  #protected() {
+    return new Set([...this.#writes.keys(), ...this.#reads.keys()]);
+  }
+
+  initialize(legacyEvents = []) {
+    if (!this.retention || this.#ready) return;
+    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    const info = lstatSync(this.directory);
+    if (!info.isDirectory() || (process.platform !== 'win32' && (info.mode & 0o077) !== 0)) {
+      throw adapterError('media.unsafe-directory');
+    }
+    this.retention.initialize(legacyEvents);
+    this.#ready = true;
+  }
+
+  retain(event) {
+    this.initialize();
+    this.retention?.retain(event, this.#protected());
+  }
+
+  scopeAvailable(event) {
+    this.initialize();
+    return this.retention ? this.retention.scopeAvailable(event) : (event?.media ?? []);
+  }
+
+  async sweep() {
+    this.initialize();
+    return this.retention?.sweep({ protectedIds: this.#protected() });
+  }
+
+  status() {
+    this.initialize();
+    return this.retention?.status();
+  }
+
+  close() {
+    this.retention?.close();
   }
 
   async ensureDirectory() {
@@ -94,6 +139,30 @@ export class MediaStore {
     const bytes = Buffer.from(input);
     const mime = identifyImage(bytes);
     const id = digest(bytes);
+    const prior = this.#writes.get(id);
+    if (prior) return prior.promise;
+    this.initialize();
+    const activeBytes = [...this.#writes.values()].reduce((sum, item) => sum + item.size, 0);
+    const known = this.retention?.canRead(id);
+    this.retention?.admit(id, bytes.length, activeBytes, this.#protected());
+    const promise = this.#write(bytes, id, mime, known);
+    this.#writes.set(id, { promise, size: known ? 0 : bytes.length });
+    try {
+      return await promise;
+    } finally {
+      this.#writes.delete(id);
+    }
+  }
+
+  async #write(bytes, id, mime, known) {
+    if (known) {
+      try {
+        await this.#read(id);
+        return { id, mime, size: bytes.length };
+      } catch (error) {
+        if (error.code !== 'media.not-found') throw error;
+      }
+    }
     const output = join(this.directory, id);
     const temp = join(this.directory, `.${randomUUID()}.tmp`);
     await this.ensureDirectory();
@@ -103,8 +172,9 @@ export class MediaStore {
         await link(temp, output);
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        await this.read(id);
+        await this.#read(id);
       }
+      this.retention?.addFile(id, bytes.length);
       return { id, mime, size: bytes.length };
     } catch (error) {
       if (error.delivery) throw error;
@@ -116,6 +186,19 @@ export class MediaStore {
 
   async read(id) {
     if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw adapterError('media.invalid-id');
+    this.initialize();
+    if (this.retention && !this.retention.canRead(id)) throw adapterError('media.not-found');
+    this.#reads.set(id, (this.#reads.get(id) ?? 0) + 1);
+    try {
+      return await this.#read(id);
+    } finally {
+      const remaining = this.#reads.get(id) - 1;
+      if (remaining) this.#reads.set(id, remaining);
+      else this.#reads.delete(id);
+    }
+  }
+
+  async #read(id) {
     let handle;
     try {
       await this.ensureDirectory();

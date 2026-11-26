@@ -6,21 +6,41 @@
     "endpoint": "https://api.deepseek.com/chat/completions",
     "name": "deepseek-v4-flash",
     "vision": false,
+    "visionConsent": { "confirmed": false, "scopes": [] },
     "thinking": false
   },
   "sessions": { "tokenBudget": 8000, "openingRecent": 6, "maxReplyTokens": 512 },
-  "memory": { "recentLimit": 8, "relatedLimit": 5, "searchLimit": 180 },
+  "memory": { "recentLimit": 8, "relatedLimit": 5, "searchLimit": 180, "deriveOnRotate": true, "semanticThreshold": 0.82 },
   "automation": {
     "timezone": "UTC",
     "quietHours": null,
     "modelRequestsPerDay": 60,
     "estimatedTokensPerDay": 150000,
-    "sendsPerDay": 60
+    "sendsPerDay": 60,
+    "taskRunsPerDay": 24
   },
+  "media": {
+    "retentionDays": 30,
+    "conversationBytes": 268435456,
+    "globalBytes": 2147483648
+  },
+  "tasks": [],
   "qq": {
     "enabled": false,
     "selfId": "",
     "endpoint": "http://127.0.0.1:5700",
+    "eventWebSocket": "",
+    "mediaOrigins": [],
+    "conversations": [],
+    "listenGroups": [],
+    "quoteReplies": false,
+    "mentionSender": false,
+    "allowRecall": false
+  },
+  "qqOfficial": {
+    "enabled": false,
+    "sandbox": true,
+    "appId": "",
     "mediaOrigins": [],
     "conversations": []
   },
@@ -31,12 +51,34 @@
     "enableComments": false,
     "allowWrites": false,
     "allowDynamicPublish": false,
+    "allowFavorites": false,
+    "favoriteFolderId": "",
+    "discovery": {
+      "topics": [],
+      "sourceMids": [],
+      "perRun": 3,
+      "dailyBrowse": 8,
+      "dailyRate": 8,
+      "dailyFavorite": 1,
+      "dailyShare": 5,
+      "dailyRevisit": 2,
+      "favoriteMinScore": 4,
+      "shareMinScore": 4,
+      "favoriteAllowlist": []
+    },
     "pollSeconds": 90
   },
   "wechat": {
     "enabled": false,
     "appId": "",
     "conversations": [],
+    "allowWrites": false
+  },
+  "wechatPersonal": {
+    "enabled": false,
+    "endpoint": "http://127.0.0.1:6201",
+    "pollSeconds": 30,
+    "chats": [],
     "allowWrites": false
   }
 }

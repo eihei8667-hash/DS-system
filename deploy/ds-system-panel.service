@@ -1,0 +1,23 @@
+[Unit]
+Description=DS-system management panel
+After=network.target
+
+[Service]
+Type=simple
+User=ds-system
+Group=ds-system
+WorkingDirectory=/opt/ds-system
+EnvironmentFile=/etc/ds-system/service.env
+ExecStart=/usr/bin/node /opt/ds-system/panel/server.mjs
+StateDirectory=ds-system
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+Restart=on-failure
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

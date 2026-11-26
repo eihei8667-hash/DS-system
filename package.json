@@ -1,12 +1,13 @@
 {
   "name": "ds-system",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "One shared character and memory service for QQ, Bilibili and WeChat",
-  "engines": { "node": ">=24" },
+  "engines": { "node": ">=24.15.0" },
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
+    "check": "node tools/check.mjs",
     "test": "node --test",
     "demo": "node tools/demo.mjs",
     "admin": "node --env-file-if-exists=.env tools/admin.mjs"

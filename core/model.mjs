@@ -30,13 +30,19 @@ export class ChatModel {
     Object.assign(this, { endpoint, name, key, vision, thinking, maxReplyTokens, mediaStore, fetchImpl });
   }
 
-  async generate(messages, { media = [], beforeRequest = () => {} } = {}) {
+  async generate(messages, { media = [], beforeRequest = () => {}, json = false, maxTokens = this.maxReplyTokens } = {}) {
     let prompt = messages;
     if (this.vision && media.length) {
       const index = messages.length - 1;
       const content = [{ type: 'text', text: messages[index].content }];
       for (const item of media.slice(0, 2)) {
-        const image = await this.mediaStore.read(item.id);
+        let image;
+        try {
+          image = await this.mediaStore.read(item.id);
+        } catch (error) {
+          if (['media.not-found', 'media.evicted'].includes(error.code)) continue;
+          throw error;
+        }
         if (image.size > 4 * 1024 * 1024) continue;
         content.push({ type: 'image_url', image_url: {
           url: `data:${image.mime};base64,${Buffer.from(image.bytes).toString('base64')}`
@@ -51,7 +57,8 @@ export class ChatModel {
         method: 'POST',
         headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: this.name, messages: prompt, max_tokens: this.maxReplyTokens, stream: false,
+          model: this.name, messages: prompt, max_tokens: maxTokens, stream: false,
+          ...(json ? { response_format: { type: 'json_object' } } : {}),
           ...(this.thinking === null ? {} : { thinking: { type: this.thinking ? 'enabled' : 'disabled' } })
         }),
         redirect: 'error',

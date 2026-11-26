@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 config.local.json
+panel.local.json
 persona.local.md
 data/
 backup/
@@ -12,3 +13,4 @@ backup/
 *.log
 node_modules/
 .DS_Store
+__pycache__/

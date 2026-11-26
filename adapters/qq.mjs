@@ -26,7 +26,8 @@ function imageSource(data) {
 }
 
 export class QQAdapter {
-  constructor({ endpoint, accessToken, selfId, mediaStore, mediaOrigins = [], fetchImpl = fetch, timeoutMs = 7000 }) {
+  constructor({ endpoint, accessToken, selfId, mediaStore, mediaOrigins = [], fetchImpl = fetch, timeoutMs = 7000,
+    quoteReplies = false, mentionSender = false, allowRecall = false }) {
     const url = serviceUrl(endpoint);
     if (url.search || (selfId != null && !numericId(selfId)) || !Array.isArray(mediaOrigins) ||
         typeof accessToken !== 'string' || !accessToken || /[^\x21-\x7e]/.test(accessToken) ||
@@ -45,6 +46,9 @@ export class QQAdapter {
     });
     this.fetch = fetchImpl;
     this.timeoutMs = timeoutMs;
+    this.quoteReplies = quoteReplies;
+    this.mentionSender = mentionSender;
+    this.allowRecall = allowRecall;
   }
 
   async normalize(payload, { authorize, includeMedia = true } = {}) {
@@ -78,6 +82,14 @@ export class QQAdapter {
             segments.push({ type: 'text', text: data.text });
           }
           break;
+        case 'markdown': {
+          const source = data.content ?? data.text;
+          if (typeof source === 'string') {
+            textParts.push(source);
+            segments.push({ type: 'markdown', text: source });
+          }
+          break;
+        }
         case 'at': {
           const target = numericId(data.qq);
           if (target === self) mentioned = true;
@@ -86,7 +98,7 @@ export class QQAdapter {
         }
         case 'image': {
           const index = segments.length;
-          segments.push({ type: 'image' });
+          segments.push({ type: 'image', unavailable: 'MEDIA_URL_MISSING' });
           imageSources.push({ index, url: imageSource(data) });
           break;
         }
@@ -106,6 +118,12 @@ export class QQAdapter {
         case 'record':
         case 'video':
         case 'forward':
+        case 'file': {
+          const ref = data.id ?? data.file_id;
+          segments.push({ type: segment.type, unavailable: 'UNSUPPORTED_ATTACHMENT',
+            ...(typeof ref === 'string' && /^[a-zA-Z0-9_-]{1,180}$/.test(ref) ? { reference: ref } : {}) });
+          break;
+        }
         case 'rps':
         case 'dice':
           segments.push({ type: segment.type });
@@ -126,11 +144,13 @@ export class QQAdapter {
         const ref = await this.mediaStore.download(url, { origins: this.mediaOrigins, fetchImpl: this.fetch });
         event.media.push(ref);
         segments[index] = { type: 'image', id: ref.id };
-      } catch {
-        // Keep other message segments and avoid leaking a URL or token in logs.
+      } catch (error) {
+        segments[index].unavailable = error.code === 'media.origin-denied' ? 'ORIGIN_DENIED' : 'DOWNLOAD_UNAVAILABLE';
       }
     }
-    if (imageSources.length !== event.media.length) event.mediaUnavailable = imageSources.length - event.media.length;
+    for (const { index } of imageSources.slice(MAX_IMAGES)) segments[index].unavailable = 'EVENT_MEDIA_LIMIT';
+    const missing = segments.filter(item => item.unavailable).length;
+    if (missing) event.mediaUnavailable = missing;
     return event;
   }
 
@@ -142,6 +162,7 @@ export class QQAdapter {
     if (event?.platform !== 'qq' || !destination || !Number.isSafeInteger(target)) {
       throw adapterError('qq.invalid-destination');
     }
+    const group = destination[1] === 'group';
     const text = reply?.text ?? '';
     const images = reply?.media ?? [];
     if (typeof text !== 'string' || !Array.isArray(images) || images.length > MAX_IMAGES ||
@@ -149,8 +170,11 @@ export class QQAdapter {
       throw adapterError('qq.invalid-reply');
     }
 
+    const replyTo = reply?.replyTo ?? (this.quoteReplies ? event.id : null);
+    const mention = group && this.mentionSender ? numericId(event.actorId) : null;
     const parts = reply?.segments ?? [
-      ...(reply?.replyTo == null ? [] : [{ type: 'reply', id: reply.replyTo }]),
+      ...(replyTo == null ? [] : [{ type: 'reply', id: replyTo }]),
+      ...(mention ? [{ type: 'at', target: mention }] : []),
       ...(text ? [{ type: 'text', text }] : []),
       ...images.map(({ id }) => ({ type: 'image', id })),
     ];
@@ -171,43 +195,65 @@ export class QQAdapter {
         message.push({ type: 'image', data: { file: `base64://${bytes.toString('base64')}` } });
       } else if (part?.type === 'reply' && numericId(part.id, true)) {
         message.push({ type: 'reply', data: { id: String(part.id) } });
+      } else if (part?.type === 'at' && group && numericId(part.target)) {
+        message.push({ type: 'at', data: { qq: String(part.target) } });
       } else if (part?.type === 'face' && numericId(part.id, true) && Number(part.id) >= 0) {
         message.push({ type: 'face', data: { id: String(part.id) } });
       } else {
         throw adapterError('qq.invalid-segment');
       }
     }
-    if (!message.some((part) => part.type !== 'reply')) throw adapterError('qq.empty-reply');
+    if (!message.some((part) => part.type !== 'reply' && part.type !== 'at')) throw adapterError('qq.empty-reply');
 
-    const group = destination[1] === 'group';
     const action = group ? 'send_group_msg' : 'send_private_msg';
+    const result = await this.action(action, { [group ? 'group_id' : 'user_id']: target, message });
+    const id = numericId(result?.data?.message_id, true);
+    if (!id) throw adapterError('qq.send-unconfirmed', 'ambiguous');
+    return { id };
+  }
+
+  async retract(event, receipt) {
+    if (!this.allowRecall || !this.selfId || event?.platform !== 'qq') throw adapterError('qq.recall-disabled');
+    const routing = /^(private|group):([1-9][0-9]{0,17})$/.exec(event.conversationId ?? '');
+    const id = numericId(receipt, true);
+    if (!routing || !id) throw adapterError('qq.recall-target-unverified');
+    const params = { message_id: Number(id) };
+    const verified = (await this.action('get_msg', params, { readOnly: true })).data;
+    const own = numericId(verified?.sender?.user_id) === this.selfId;
+    const target = routing[1] === 'group' ? verified?.group_id : (verified?.target_id ?? verified?.user_id);
+    if (!own || numericId(verified?.message_id, true) !== id || verified?.message_type !== routing[1] ||
+        numericId(target) !== routing[2]) throw adapterError('qq.recall-target-unverified');
+    await this.action('delete_msg', params);
+    return { retracted: true };
+  }
+
+  async action(action, payload, { readOnly = false } = {}) {
     let response;
     try {
       response = await this.fetch(new URL(action, this.endpoint), {
         method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(this.timeoutMs),
         headers: { authorization: `Bearer ${this.accessToken}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ [group ? 'group_id' : 'user_id']: target, message }),
+        body: JSON.stringify(payload),
       });
     } catch (error) {
-      const delivery = BEFORE_CONNECT.has(error?.cause?.code) ? 'retryable' : 'ambiguous';
+      const delivery = readOnly || BEFORE_CONNECT.has(error?.cause?.code) ? 'retryable' : 'ambiguous';
       throw adapterError('qq.send-request-failed', delivery);
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      const delivery = DEFINITE_HTTP_REJECTION.has(response.status) ? 'rejected' : 'ambiguous';
+      const delivery = DEFINITE_HTTP_REJECTION.has(response.status) ? 'rejected' : readOnly ? 'retryable' : 'ambiguous';
       throw adapterError('qq.send-http-error', delivery);
     }
     let result;
     try {
       result = JSON.parse((await readBounded(response, 65_536, 'qq.send-response-too-large')).toString('utf8'));
     } catch {
-      throw adapterError('qq.send-response-invalid', 'ambiguous');
+      throw adapterError('qq.send-response-invalid', readOnly ? 'retryable' : 'ambiguous');
     }
-    const id = numericId(result?.data?.message_id, true);
-    if (result?.status === 'ok' && result.retcode === 0 && id) return { id };
+    if (result?.status === 'ok' && result.retcode === 0) return result;
     if (result?.status === 'failed' && [1400, 1401, 1403, 1404].includes(result.retcode)) {
       throw adapterError('qq.send-rejected');
     }
-    throw adapterError('qq.send-unconfirmed', 'ambiguous');
+    throw adapterError('qq.send-unconfirmed', readOnly ? 'retryable' : 'ambiguous');
   }
 }

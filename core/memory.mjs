@@ -57,7 +57,7 @@ export function indexText(text) {
 }
 
 export class Memory {
-  constructor(store, { recentLimit = 6, relatedLimit = 4, searchLimit = 32, factLimit = 10, now = Date.now } = {}) {
+  constructor(store, { recentLimit = 8, relatedLimit = 5, searchLimit = 180, factLimit = 10, now = Date.now } = {}) {
     this.store = store;
     this.recentLimit = recentLimit;
     this.relatedLimit = relatedLimit;
@@ -67,8 +67,10 @@ export class Memory {
   }
 
   recall(event, { beforeId } = {}) {
+    if (!promptable(event)) return { recent: [], related: [], facts: [] };
     const recent = this.store.recentEpisodes(event, beforeId, this.recentLimit);
     const facts = this.store.getFacts(event, this.factLimit);
+    if (this.relatedLimit === 0) return { recent, related: [], facts };
     const { keywords, features } = indexText(event.text);
     const terms = [...new Set(keywords)].slice(0, MAX_FEATURES);
     const keywordQuery = terms.map(term => '"' + term + '"').join(' OR ');
@@ -88,17 +90,20 @@ export class Memory {
         const ageDays = Math.max(0, now - Date.parse(episode.occurredAt)) / DAY;
         const recency = 0.35 + 0.65 / (1 + ageDays / 45);
         const uses = 1 + Math.min(0.35, 0.08 * Math.log1p(episode.recallCount));
-        return { episode, score: scores.get(episode.episodeId) * recency * uses };
+        const speaker = episode.sameActor ? 1.2 : 1;
+        return { episode, score: scores.get(episode.episodeId) * recency * uses * speaker };
       })
       .sort((a, b) => b.score - a.score || b.episode.episodeId - a.episode.episodeId)
       .slice(0, this.relatedLimit)
       .map(({ episode }) => episode.episodeId);
     const loaded = new Map(this.store.getEpisodes(event, relatedIds).map(episode => [episode.episodeId, episode]));
-    const related = relatedIds.map(id => loaded.get(id));
-    return { recent, related, facts };
+    const related = relatedIds.flatMap(id => loaded.has(id) ? [loaded.get(id)] : []);
+    return { recent, related, facts, quoted: this.store.quotedEpisode(event) };
   }
 
   recordUse(episodes) {
     this.store.touchRecall(episodes.map(episode => episode.episodeId));
   }
 }
+import { promptable } from './sensitivity.mjs';
+

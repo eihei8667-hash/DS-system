@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DS-system 控制台</title>
+<link rel="stylesheet" href="/panel.css">
+<script type="module" src="/panel.js"></script>
+<body>
+<main>
+  <header><div><h1>DS-system 控制台</h1><p id="connection" aria-live="polite">正在读取服务状态</p></div>
+    <button id="restart" type="button" hidden>重启 DS-system</button></header>
+  <p id="notice" role="status" hidden></p>
+  <section><h2>平台</h2><div id="platforms" class="grid"></div></section>
+  <div class="grid paired">
+    <section><h2>今日额度</h2><div id="quotas"></div></section>
+    <section><h2>服务器</h2><dl id="host"></dl></section>
+  </div>
+  <div class="grid paired">
+    <section><h2>消息与待核对</h2><dl id="inbox"></dl><ul id="issues"></ul><ul id="reviews"></ul></section>
+    <section><h2>任务与媒体</h2><dl id="tasks"></dl><dl id="media"></dl></section>
+  </div>
+  <section><h2>运行日志</h2><pre id="logs"></pre></section>
+</main>
+</body>
+</html>

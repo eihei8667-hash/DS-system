@@ -11,12 +11,17 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
+    strategy:
+      matrix:
+        node: ['24.15.0', '24']
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
-          node-version: '24'
+          node-version: ${{ matrix.node }}
+      - run: node tools/check.mjs
+      - run: python3 -m py_compile deploy/wechat-personal.py
       - run: node --test
       - run: node tools/demo.mjs
